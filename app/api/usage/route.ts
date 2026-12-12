@@ -13,12 +13,25 @@ export async function GET() {
   }
 }
 
+// Streaming requires an explicit opt-in. Wildcards alone keep the JSON response.
+function wantsProgress(accept: string | null) {
+  const weights = new Map<string, number>();
+  for (const range of accept?.toLowerCase().split(",") ?? []) {
+    const [type, ...params] = range.trim().split(/\s*;\s*/);
+    const quality = Number(params.find(param => param.startsWith("q="))?.slice(2) ?? 1);
+    if (quality >= 0 && quality <= 1) weights.set(type, Math.max(weights.get(type) ?? 0, quality));
+  }
+  const stream = weights.get("application/x-ndjson") ?? 0;
+  const json = weights.get("application/json") ?? weights.get("application/*") ?? weights.get("*/*") ?? 0;
+  return stream > 0 && stream >= json;
+}
+
 export async function POST(request: NextRequest) {
   const since = Date.parse(request.nextUrl.searchParams.get("since") ?? "") / 1000;
   const until = Date.parse(request.nextUrl.searchParams.get("until") ?? "") / 1000;
   const error = usageRangeError(since, until);
   if (error) return NextResponse.json({ error }, { status: 400 });
-  if (request.headers.get("Accept") === "application/x-ndjson") return streamReport(since, until, request.signal);
+  if (wantsProgress(request.headers.get("Accept"))) return streamReport(since, until, request.signal);
   try {
     return NextResponse.json(await generateUsageData(since, until, { signal: request.signal }), { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

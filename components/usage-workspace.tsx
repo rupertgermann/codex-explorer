@@ -62,6 +62,7 @@ function UsageHeader({ data, onReport }: { data: UsageData | null; onReport: (bo
   const [until, setUntil] = useState(() => localInput(Math.ceil(Date.now() / 60000) * 60));
   const [progress, setProgress] = useState<UsageProgress | null>(null);
   const loading = progress !== null;
+  const saving = progress?.phase === "saving";
   const [error, setError] = useState("");
   const [restoring, setRestoring] = useState(true);
   const request = useRef<AbortController | null>(null);
@@ -109,8 +110,8 @@ function UsageHeader({ data, onReport }: { data: UsageData | null; onReport: (bo
         <form className="flex w-full max-w-full flex-wrap items-end gap-2 xl:w-auto" onSubmit={e => { e.preventDefault(); void load(new FormData(e.currentTarget)); }}>
       <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report from<Input type="datetime-local" aria-label="Report from" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="since" value={since} onChange={e => setSince(e.target.value)} required /></label>
       <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report to<Input type="datetime-local" aria-label="Report to" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="until" value={until} onChange={e => setUntil(e.target.value)} required /></label>
-      <Button type="submit" className="w-full sm:w-auto" disabled={loading || restoring}>{loading || restoring ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}{restoring ? "Loading saved report…" : loading ? "Reading telemetry…" : data ? "Regenerate report" : "Generate report"}</Button>
-      {loading && <Button variant="outline" type="button" onClick={() => { request.current?.abort(); setProgress(null); }}>Cancel</Button>}
+      <Button type="submit" className="w-full sm:w-auto" disabled={loading || restoring}>{loading || restoring ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}{restoring ? "Loading saved report…" : saving ? "Finishing report…" : loading ? "Reading telemetry…" : data ? "Regenerate report" : "Generate report"}</Button>
+      {loading && !saving && <Button variant="outline" type="button" onClick={() => { request.current?.abort(); setProgress(null); }}>Cancel</Button>}
         </form>
       </div>
       <div className="mt-2 flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs leading-5 text-muted-foreground"><p>Tokens, active time and measured account quota across local and archived sessions.</p><p>Local time · exclusive end{data ? ` · Saved ${formatDate(data.generatedAt)}` : " · Saved on this device"}</p></div>

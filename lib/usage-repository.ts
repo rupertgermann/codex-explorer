@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { atomicMemoryWrite } from "./memory.ts";
 import { SessionRepository, sessionFileKey } from "./sessions.ts";
 import { pruneUsageTelemetry, scanUsageTelemetry } from "./usage-telemetry.ts";
@@ -71,7 +72,11 @@ export function readCachedUsageData(options: UsageOptions = {}): UsageData | nul
 export async function generateUsageData(since: number, until: number, options: UsageOptions = {}): Promise<UsageData> {
   const data = await readUsageData(since, until, { ...options,
     evidenceCacheDirectory: options.evidenceCacheDirectory ?? join(/* turbopackIgnore: true */ process.cwd(), ".cache", "usage-evidence") });
-  options.onProgress?.({ phase: "saving", completed: data.coverage.scanned });
+  if (options.onProgress) {
+    options.onProgress({ phase: "saving", completed: data.coverage.scanned });
+    // Let the stream flush and handle pending disconnects before the atomic write.
+    await setImmediate();
+  }
   options.signal?.throwIfAborted();
   data.generatedAt = Date.now() / 1000;
   atomicMemoryWrite(usageCachePath(options), JSON.stringify(data));

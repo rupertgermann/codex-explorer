@@ -64,7 +64,7 @@ See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual
 
 Open **Usage report** to see the last successfully generated report automatically, including after a page reload or app restart. If no report exists, choose the start and end in your local timezone and press **Generate report**. To include new telemetry, adjust the period as needed and press **Regenerate report**. The end is exclusive. Scanning is explicit and cancellable; the previous report remains available during generation and after a failed or cancelled scan. Changing model, effort or speed filters reuses the saved telemetry. Session rows show their own filtered usage, with model breakdowns and one-hour or six-hour windows. CSV exports use UTC timestamps.
 
-The progress indicator counts session files as Explorer indexes them, then shows how many eligible files it has processed. For large uncached files it also shows the amount read in the current file, measured after decompression. Even a one-day report can need older files to reconcile resumed sessions and avoid counting the same usage twice.
+The progress indicator counts session files as Explorer indexes them, then shows how many eligible files it has processed. For large uncached files it also shows the amount read in the current file, measured after decompression. **Cancel** is available during indexing and scanning. Once saving begins, Explorer finishes the update. Even a one-day report can need older files to reconcile resumed sessions and avoid counting the same usage twice.
 
 Choose up to 3,660 days per report. The table shows windows in batches of 240 and exports the entire selected range. After an update, use **Regenerate report** to apply accounting corrections to previously saved results.
 

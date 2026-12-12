@@ -77,6 +77,34 @@ test("restores, filters and regenerates a 150,000-event session without losing t
   expect(errors).toEqual([]);
 });
 
+test("Cancel is available during scanning and disappears when saving begins", async ({ page }) => {
+  await page.route("**/api/usage", route => route.fulfill({ json: null }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Usage report", exact: true }).click();
+  const generate = page.getByRole("button", { name: "Generate report", exact: true });
+  await expect(generate).toBeEnabled();
+  const writer = await page.evaluateHandle(() => {
+    const stream = new TransformStream<string, string>();
+    const original = window.fetch;
+    window.fetch = (url, init) => init?.method === "POST" && String(url).startsWith("/api/usage?")
+      ? Promise.resolve(new Response(stream.readable.pipeThrough(new TextEncoderStream()), { headers: { "Content-Type": "application/x-ndjson" } }))
+      : original(url, init);
+    return stream.writable.getWriter();
+  });
+  await generate.click();
+  const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+  await writer.evaluate(w => w.write('{"phase":"scanning","completed":1,"total":2,"fileBytes":0}\n'));
+  await expect(page.getByRole("status")).toContainText("1 of 2 files processed");
+  await expect(cancel).toBeEnabled();
+  await writer.evaluate(w => w.write('{"phase":"saving","completed":2}\n'));
+  await expect(page.getByRole("status")).toContainText("Saving report");
+  await expect(cancel).toBeHidden();
+  await writer.evaluate(w => w.write('{"error":"Could not save report"}\n'));
+  await writer.evaluate(w => w.close());
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("Could not save report");
+  await expect(generate).toBeEnabled();
+});
+
 test("quota bucket and minimum-duration controls retain ownership results", async ({ page }) => {
   const data: UsageData = {
     since, until: since + 1800, generatedAt: since,

@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { buildUsageReport } from "../lib/usage-report.ts";
 import { generateUsageData, readCachedUsageData } from "../lib/usage-repository.ts";
 
@@ -45,8 +46,11 @@ test("usage API restores the last successful report without scanning and replace
     assert.equal(missing.headers.get("cache-control"), "no-store");
     assert.equal(await missing.json(), null);
 
-    const first = await POST(request());
+    const plain = request();
+    plain.headers.set("Accept", "application/x-ndjson;q=0, application/json");
+    const first = await POST(plain);
     assert.equal(first.status, 200);
+    assert.match(first.headers.get("content-type"), /^application\/json/);
     const saved = await first.json();
     assert.equal(buildUsageReport(saved).summary.total_tokens, 110);
     assert.equal(buildUsageReport(saved, { speed: "fast" }).summary.total_tokens, 110);
@@ -89,7 +93,23 @@ test("usage API restores the last successful report without scanning and replace
     assert.equal(readCachedUsageData({ home: join(directory, "other-home") }), null);
     assert.equal(readCachedUsageData({ roots: [join(directory, "other-sessions")] }), null);
 
+    // Disconnect as the server announces publication, before the atomic write.
+    const late = request(undefined, since, until + 7200);
+    late.headers.set("Accept", "application/x-ndjson");
+    const pending = (await POST(late)).body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await pending.read();
+      assert.equal(done, false);
+      if (JSON.parse(decoder.decode(value)).phase === "saving") break;
+    }
+    await pending.cancel();
+    await setImmediate();
+    assert.deepEqual(await (await GET()).json(), latest);
+
+    scan.headers.set("Accept", "Application/X-NDJSON; q=1");
     const cancelled = await POST(scan);
+    assert.match(cancelled.headers.get("content-type"), /application\/x-ndjson/);
     const reader = cancelled.body.getReader();
     const firstUpdate = await reader.read();
     assert.equal(JSON.parse(new TextDecoder().decode(firstUpdate.value)).phase, "indexing");
