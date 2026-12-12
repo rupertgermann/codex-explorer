@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +55,27 @@ test("archive and search keep readable files and report bad compressed files wit
   assert.deepEqual(result.unreadable, list.unreadable);
   assert.deepEqual(result.results.map(s => s.path), ["healthy.jsonl"]);
   await assert.rejects(new SessionRepository(root).catalog());
+});
+
+test("search returns readable matches alongside inaccessible plain sessions", async t => {
+  const { root } = archive(t);
+  const blocked = "nested/blocked file.jsonl";
+  mkdirSync(join(root, "nested"));
+  writeSession(root, blocked, "needle in inaccessible file");
+  writeSession(root, "healthy.jsonl", "needle in readable file");
+  chmodSync(join(root, blocked), 0);
+  try {
+    readFileSync(join(root, blocked));
+    return t.skip("This account can read files regardless of their permission bits.");
+  } catch (error) {
+    assert.equal(error.code, "EACCES");
+  }
+  const { GET: search } = await import("../app/api/sessions/search/route.ts");
+  const response = await search(new NextRequest("http://localhost/api/sessions/search?q=needle"));
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.unreadable, [blocked]);
+  assert.deepEqual(result.results.map(session => session.path), ["healthy.jsonl"]);
 });
 
 test("session content endpoints reject ancestor links escaping to a sibling with the archive prefix", async (t) => {

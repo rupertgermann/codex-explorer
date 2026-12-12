@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createReadStream, existsSync, lstatSync, openSync, closeSync, readSync, realpathSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
+import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { createZstdDecompress } from "node:zlib";
 import { homedir } from "node:os";
@@ -425,7 +426,7 @@ async function streamMatches(path: string, query: string, signal: AbortSignal) {
 
 // rg --json emits entire matching lines, including multi-megabyte tool output.
 // Ask only for paths and use the same bounded excerpt reader for both formats.
-function matchingPlainFiles(root: string, query: string, signal: AbortSignal): Promise<string[]> {
+function matchingPlainFiles(root: string, query: string, signal: AbortSignal, onUnreadable?: (path: string) => void): Promise<string[]> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn("rg", ["--files-with-matches", "--null", "--fixed-strings", "--ignore-case", "--sortr", "path", "--glob", "*.jsonl", "--", query, root], {
       stdio: ["ignore", "pipe", "pipe"], signal,
@@ -441,7 +442,13 @@ function matchingPlainFiles(root: string, query: string, signal: AbortSignal): P
       }
       if (paths.length === 100) child.kill();
     });
-    child.stderr.setEncoding("utf8").on("data", chunk => { if (stderr.length < 20_000) stderr += chunk; });
+    // rg exits with 2 for individual read failures even when it found valid matches.
+    const unreadable = new Set<string>();
+    createInterface({ input: child.stderr }).on("line", line => {
+      const file = line.match(/^rg: (.+\.jsonl): /)?.[1];
+      if (file?.startsWith(root + sep)) unreadable.add(relative(root, file));
+      else if (stderr.length < 20_000) stderr += line + "\n";
+    });
     child.on("error", error => {
       const message = (error as NodeJS.ErrnoException).code === "ENOENT"
         ? "Session search requires ripgrep (`rg`) on PATH."
@@ -449,8 +456,10 @@ function matchingPlainFiles(root: string, query: string, signal: AbortSignal): P
       reject(new SessionSearchError(message));
     });
     child.on("close", code => {
-      if (code === 0 || code === 1 || paths.length === 100) resolvePromise(paths);
-      else reject(new SessionSearchError(stderr.trim() || `Session search exited with code ${code}.`));
+      if (code === 0 || code === 1 || paths.length === 100 || (code === 2 && unreadable.size > 0 && !stderr)) {
+        for (const path of unreadable) onUnreadable?.(path);
+        resolvePromise(paths);
+      } else reject(new SessionSearchError(stderr.trim() || `Session search exited with code ${code}.`));
     });
   });
 }
@@ -530,7 +539,7 @@ export class SessionRepository {
     const results: SessionSearchResult[] = [];
     const priority = { user: 0, assistant: 1, tool: 2, metadata: 3, raw: 4 };
     try {
-      const plain = await matchingPlainFiles(this.root, needle, signal);
+      const plain = await matchingPlainFiles(this.root, needle, signal, options.onUnreadable);
       const compressed: string[] = [];
       for await (const path of catalogPaths(this.root, signal)) {
         if (path.endsWith(".zst")) compressed.push(path);
