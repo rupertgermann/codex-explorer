@@ -215,6 +215,21 @@ test("historical speed settings keep legacy ultrafast distinct and auto unknown 
 });
 
 
+test("a fork rejects an impossible last request but preserves its valid lifetime baseline", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-fork-invalid-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const [id, last] of [["overflow", { input_tokens: 890, output_tokens: 10 }], ["subset", { input_tokens: 50, output_tokens: 20 }]]) {
+    const first = count(10, 100);
+    first.payload.info.last_token_usage = last;
+    const rows = [record(0, "session_meta", { id, forked_from_id: "parent" }),
+      event(1, "task_started", { turn_id: "own" }), first, count(20, 110)];
+    writeFileSync(join(home, id + ".jsonl"), rows.map(r => JSON.stringify(r)).join("\n"));
+  }
+  const data = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
+  assert.equal(data.coverage.invalidUsage, 2);
+  assert.deepEqual(data.events.map(e => e.usage.total_tokens), [10, 10]);
+});
+
 test("the first snapshot of a compressed fork counts its last request rather than inherited lifetime usage", async () => {
   const home = mkdtempSync(join(tmpdir(), "codex-usage-inherited-"));
   try {
@@ -394,6 +409,21 @@ test("a foreign thread's exact carried counter is a baseline, including its inhe
     const data = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
     assert.deepEqual(data.events.map(e => e.usage.total_tokens), [50]);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a resumed file repeating the previous lifetime total at a new time adds no tokens", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-resume-unchanged-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (name, start, rows) => writeFileSync(join(home, name), [record(start, "session_meta", { id: "same" }), ...rows].map(r => JSON.stringify(r)).join("\n"));
+  write("original.jsonl", 0, [count(10, 100)]);
+  const repeated = count(20, 100);
+  repeated.payload.info.last_token_usage = repeated.payload.info.total_token_usage;
+  write("resumed.jsonl", 15, [repeated, count(30, 120)]);
+  for (const start of [0, 15]) {
+    const data = await readUsageData(epoch + start, epoch + 100, { home, roots: [home] });
+    assert.equal(buildUsageReport(data).summary.total_tokens, start ? 20 : 120);
+    assert.equal(data.events.some(event => event.t === epoch + 20), false);
+  }
 });
 
 test("resumed segments subtract only a full-vector baseline proven by an earlier source of the same session", async () => {

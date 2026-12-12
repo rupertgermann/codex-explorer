@@ -87,7 +87,7 @@ export async function readUsageData(since: number, until: number, options: Usage
   const seenFiles = new Map<string, string>();
   const compactions = new Map<string, CompactionRequest>();
   const accountedCompactions = new Set<string>();
-  const initialSnapshots: { event: UsageEvent; total: Tokens; last: Tokens }[] = [];
+  const initialSnapshots: { event: UsageEvent; total: Tokens; last: Tokens | null }[] = [];
   const counterSnapshots: { sessionId: string; source: string; t: number; total: Tokens }[] = [];
   const catalogs = await Promise.all(roots.map(async root => ({ root, sessions: (await new SessionRepository(root).catalog({ refresh: true, signal: options.signal })).sessions })));
   const selectedCatalogs = catalogs.map(({ root, sessions }) => ({ root, sessions: sessions.filter(file => {
@@ -220,8 +220,10 @@ export async function readUsageData(since: number, until: number, options: Usage
         const inherited = !owned || initial && inheritedCounter && sameTokens(inheritedCounter, total);
         // A fork's first lifetime counter can include unreported parent history.
         const first = initial && forked ? tokens(object(p.info).last_token_usage) : total;
+        const impossibleFirst = initial && forked && !inherited && first &&
+          (!validTokens(first) || TOKEN_FIELDS.some(key => first[key] > total[key]));
         const delta = emptyTokens();
-        if (!inherited && first) {
+        if (!inherited && first && !impossibleFirst) {
           for (const key of TOKEN_FIELDS) delta[key] = !previous || total.total_tokens < previous.total_tokens ? first[key] : total[key] - previous[key];
         }
         if (!validTokens(total) || TOKEN_FIELDS.some(k => delta[k] < 0) || !validTokens(delta)) {
@@ -231,6 +233,7 @@ export async function readUsageData(since: number, until: number, options: Usage
         // Only validated counters may establish a baseline here or in a resumed file.
         if (repeatedSessions.has(sid) && t < until) counterSnapshots.push({ sessionId: sid, source, t, total });
         previous = total;
+        if (impossibleFirst && t >= since && t < until) data.coverage.invalidUsage++;
         if (!inherited && !first && t >= since && t < until) data.coverage.undatedUsage++;
         if (!delta.total_tokens) return;
         const pending = requests.get(latestResponse);
@@ -240,8 +243,9 @@ export async function readUsageData(since: number, until: number, options: Usage
         if (t >= since && t < until) {
           const event: UsageEvent = { ...current, t, sessionId: sid, turn: turnId, usage: delta, source, line };
           events.push(event);
-          const last = tokens(object(p.info).last_token_usage);
-          if (initial && !forked && last && validTokens(last)) initialSnapshots.push({ event, total, last });
+          if (initial && !forked && repeatedSessions.has(sid)) {
+            initialSnapshots.push({ event, total, last: tokens(object(p.info).last_token_usage) });
+          }
         }
       }, options.signal, options.evidenceCacheDirectory);
       data.coverage.skippedRecords += scan.skippedLines;
@@ -291,11 +295,22 @@ export async function readUsageData(since: number, until: number, options: Usage
   }
   // Resumed segments can retain the same session ID and start at a prior file's lifetime total.
   const priorBySession = Map.groupBy(counterSnapshots, snapshot => snapshot.sessionId);
+  const carried = new Set<UsageEvent>();
   for (const initial of initialSnapshots) {
+    const prior = priorBySession.get(initial.event.sessionId) ?? [];
+    let latest: typeof prior[number] | undefined;
+    for (const snapshot of prior) {
+      if (snapshot.source !== initial.event.source && snapshot.t < initial.event.t && (!latest || snapshot.t >= latest.t)) latest = snapshot;
+    }
+    // A resumed file can restamp the previous reading, including its last request.
+    if (latest && sameTokens(latest.total, initial.total)) {
+      carried.add(initial.event);
+      continue;
+    }
+    if (!initial.last || !validTokens(initial.last)) continue;
     const baseline = emptyTokens();
     for (const key of TOKEN_FIELDS) baseline[key] = initial.total[key] - initial.last[key];
     if (TOKEN_FIELDS.some(key => baseline[key] < 0)) continue;
-    const prior = priorBySession.get(initial.event.sessionId) ?? [];
     if (prior.some(snapshot => snapshot.source !== initial.event.source && snapshot.t < initial.event.t && sameTokens(snapshot.total, baseline))) initial.event.usage = initial.last;
   }
   for (const [responseId, request] of compactions) {
@@ -308,6 +323,7 @@ export async function readUsageData(since: number, until: number, options: Usage
   // across copies, including identical increments within one timestamp.
   const occurrences = new Map<string, { source: string; count: number; kept: number }>();
   data.events = data.events.filter(event => {
+    if (carried.has(event)) { data.coverage.duplicateEvents++; return false; }
     if (event.responseId || !repeatedSessions.has(event.sessionId)) return true;
     const key = JSON.stringify([event.sessionId, event.t, event.turn, event.usage]);
     let seen = occurrences.get(key);
