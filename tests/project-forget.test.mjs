@@ -374,6 +374,17 @@ test("Project Forget retains rollout, raw-thread and ad-hoc sources referenced b
   assert.deepEqual(readFileSync(join(source.home, "sessions/shared.jsonl")), session);
 });
 
+test("a neighboring project retains the raw evidence of its parent thread", async () => {
+  const source = fixture();
+  fs.appendFileSync(join(source.root, "MEMORY.md"), "- Refer to parent_thread_id=app for upstream evidence.\n");
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.ok(plan.retainedShared.some(section => section.kind === "raw" && section.content.startsWith("## Thread `app`")));
+  const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  assert.match(readFileSync(join(source.root, "raw_memories.md"), "utf8"), /## Thread `app`/);
+});
+
 test("Project Forget compares the complete rollout ID to session metadata", async () => {
   const source = fixture();
   const path = "rollout_summaries/neighbor-extra.md";

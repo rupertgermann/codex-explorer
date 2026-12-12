@@ -193,12 +193,12 @@ test("a parent field and a prefix of the rollout ID never confer ownership of a 
   assert.equal(readFileSync(raw, "utf8"), unrelated);
 });
 
-test("a surviving rollout filename protects its raw thread", async () => {
+for (const reference of ["rollout-2026-ID.jsonl", "See thread_id=ID.", 'See parent_thread_id="ID".']) test(`a surviving reference protects its raw thread (${reference})`, async () => {
   const { root } = fixture({ adHoc: false });
   const service = new MemoryForgetService(root);
   const id = "01234567-89ab-cdef-0123-456789abcdef";
   writeFileSync(join(root, "MEMORY.md"), "# Task Group: First\n## Task 1: Work\n- thread_id=" + id +
-    "\n- Keep changes simple and never add speculative features. [Task 1]\n# Task Group: Second\n- rollout-2026-" + id + ".jsonl\n");
+    "\n- Keep changes simple and never add speculative features. [Task 1]\n# Task Group: Second\n- " + reference.replace("ID", id) + "\n");
   const raw = join(root, "raw_memories.md");
   const content = "## Thread `" + id + "`\n- Independent details.\n";
   writeFileSync(raw, content);

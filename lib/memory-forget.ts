@@ -137,11 +137,12 @@ function rolloutThreadId(content: string) {
   return content.match(/^thread_id:[ \t]*([a-z0-9_-]+)[ \t]*$/im)?.[1];
 }
 
-function* threadReferences(content: string, includeParents = false) {
-  // A parent reference can protect surviving evidence, but never establishes ownership.
-  for (const match of content.matchAll(/\b(parent_)?thread_id[ \t]*[:=][ \t]*([a-z0-9_-]+)(?=[\s,;)\]}`]|$)/gi)) {
-    if (!match[1] || includeParents) yield match[2];
-  }
+function* threadReferences(content: string, purpose: "ownership" | "retention") {
+  // Prose, quotes and parent links can protect evidence. Only a complete own ID selects it.
+  const field = purpose === "retention"
+    ? /\b(?:parent_)?thread_id[ \t]*[:=][ \t]*["'`]?([a-z0-9_-]+)/gi
+    : /\bthread_id[ \t]*[:=][ \t]*([a-z0-9_-]+)(?=[\s,;)\]}`]|$)/gi;
+  for (const match of content.matchAll(field)) yield match[1];
   for (const match of content.matchAll(/rollout-[^\s)]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/gi)) yield match[1];
 }
 
@@ -164,7 +165,7 @@ function durableProvenance(content: string, sections: ForgetSection[]) {
       const nextTask = afterTask.slice(1).search(/^## Task \d+\b/m);
       const task = nextTask < 0 ? afterTask : afterTask.slice(0, nextTask + 1);
       for (const match of task.matchAll(/rollout_summaries\/[^\s)]+\.md/g)) rolloutPaths.add(match[0]);
-      for (const id of threadReferences(task)) threadIds.add(id);
+      for (const id of threadReferences(task, "ownership")) threadIds.add(id);
     }
   }
   return { rolloutPaths, threadIds };
@@ -281,8 +282,7 @@ function projectGroups(content: string) {
     const directories = workingDirectories
       .filter((directory): directory is string => directory !== null);
     const paths = [...section.content.matchAll(/(?:rollout_summaries|extensions\/ad_hoc\/notes)\/[^\s)\]`]+\.md/g)].map((match) => match[0]);
-    const threadIds = [...threadReferences(section.content)];
-    return { section, directories, invalidDirectory: workingDirectories.includes(null), paths, threadIds };
+    return { section, directories, invalidDirectory: workingDirectories.includes(null), paths };
   });
 }
 
@@ -437,8 +437,8 @@ export class MemoryForgetService {
       return normalized !== null && insideProject(normalized, directory);
     }).map(({ id }) => id))].sort();
     plan.untouchedSessionCount = plan.matchedSessionIds.length;
-    const selectedThreads = new Set(selected.flatMap((group) => group.threadIds));
-    const outsideThreads = new Set(outside.flatMap((group) => group.threadIds));
+    const selectedThreads = new Set(selected.flatMap(group => [...threadReferences(group.section.content, "ownership")]));
+    const outsideThreads = new Set(outside.flatMap(group => [...threadReferences(group.section.content, "retention")]));
     const selectedPaths = new Set(selected.flatMap((group) => group.paths));
     const outsidePaths = new Set(outside.flatMap((group) => group.paths));
     const durableBullets = bulletSections("MEMORY.md", "durable", durable);
@@ -522,7 +522,7 @@ export class MemoryForgetService {
       for (const section of bulletSections(document.path, "ad-hoc", document.content)) considerCopy(section);
     }
     for (const group of outside.filter((group) => group.directories.length === 0)) {
-      if (group.threadIds.some((id) => sessionScope(id) === "inside") || group.paths.some((path) => plan.sections.some((section) => section.path === path))) {
+      if ([...threadReferences(group.section.content, "retention")].some(id => sessionScope(id) === "inside") || group.paths.some((path) => plan.sections.some((section) => section.path === path))) {
         blockers.push(`Unresolved provenance: ${group.section.path}:${group.section.startLine} has no valid applies_to working directory.`);
       }
     }
@@ -847,7 +847,7 @@ export class MemoryForgetService {
     };
     for (const [source, text] of pending) {
       if (!text) continue;
-      for (const id of threadReferences(text, true)) raw.get(id)?.forEach(retain);
+      for (const id of threadReferences(text, "retention")) raw.get(id)?.forEach(retain);
       if (!rollouts.size) continue;
       const lines = text.split(/\r?\n/);
       for (const [path, ranges] of rollouts) {
