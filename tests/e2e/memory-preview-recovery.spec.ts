@@ -1,5 +1,17 @@
 import { expect, test } from "@playwright/test";
 
+test("an empty configured Memory store points to the alternate root without opening its files", async ({ page }) => {
+  await page.route("**/api/memory", route => route.fulfill({ json: {
+    root: "/fixture/memories", alternateRoot: "/fixture/memories_v2", files: [], directories: [],
+    totals: { files: 0, bytes: 0, words: 0, headings: 0 }, topTerms: [],
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Markdown memory" }).click();
+  await expect(page.getByText("No Markdown files found in this Memory folder.")).toBeVisible();
+  await expect(page.getByText("/fixture/memories_v2", { exact: true })).toBeVisible();
+  await expect(page.getByText("CODEX_MEMORY_DIRECTORY", { exact: true })).toBeVisible();
+});
+
 test("discards the previous Forget plan when the next preview fails", async ({ page }) => {
   const content = "# Summary\n\n- First remembered decision.\n- Second remembered decision.\n";
   const summary = {

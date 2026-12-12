@@ -1,5 +1,6 @@
 "use client";
 
+import { MarkdownImage } from "@/components/markdown-image";
 import { ModuleSidebar, ModuleSidebarTrigger } from "@/components/module-sidebar";
 
 import { FormEvent, memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -30,85 +31,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { buildSessionForest, matchingSessionPaths, sessionArchiveNavigation, type SessionTreeNode } from "@/lib/session-tree";
-import type { SessionProvenance } from "@/lib/sessions";
+import { buildSessionForest, matchingSessionPaths, sessionArchiveNavigation, sessionCalendar, type SessionTreeNode } from "@/lib/session-tree";
+import type { RawSessionPage, SessionCatalog, SessionDetail, SessionEntry, SessionProvenance, SessionScanUpdate, SessionSummary } from "@/lib/sessions";
 import { cn, formatBytes, formatDate, formatNumber } from "@/lib/utils";
 
-type SessionSummary = {
-  id: string;
-  path: string;
-  filename: string;
-  startedAt: number;
-  modifiedAt: number;
-  size: number;
-  cwd: string;
-  project: string;
-  source: string;
-  originator: string;
-  provenance: SessionProvenance;
-  parentThreadId: string;
-};
-
-type SessionCatalog = {
-  root: string;
-  indexedAt: number;
-  sessions: SessionSummary[];
-  totals: { sessions: number; bytes: number; projects: number; activeDays: number };
-  months: { month: string; sessions: number; bytes: number }[];
-  topProjects: { project: string; sessions: number; bytes: number }[];
-};
-
-type SessionEntry = {
-  id: string;
-  timestamp: number;
-  kind: "user" | "assistant" | "tool";
-  phase?: string;
-  text?: string;
-  name?: string;
-  detail?: string;
-  truncated?: boolean;
-};
-
-type SessionDetail = SessionSummary & {
-  title: string;
-  model: string;
-  effort: string;
-  entries: SessionEntry[];
-  metrics: {
-    events: number;
-    userMessages: number;
-    assistantMessages: number;
-    toolCalls: number;
-    durationMs: number;
-    scannedBytes: number;
-    skippedLines: number;
-  };
-  eventTypes: { type: string; count: number }[];
-  truncation: {
-    scanLimitReached: boolean;
-    entryLimitReached: boolean;
-    oversizedRecords: number;
-    invalidRecords: number;
-  };
-  truncated: boolean;
-};
-
-type RawSessionPage = {
-  path: string;
-  offset: number;
-  bytes: number;
-  byteLimit: number;
-  fileSize: number;
-  previousOffset: number | null;
-  nextOffset: number | null;
-  startsMidLine: boolean;
-  endsMidLine: boolean;
-  text: string;
-};
-
 type TranscriptUpdate =
-  | { type: "entry"; entry: SessionEntry }
-  | { type: "progress"; scannedBytes: number; totalBytes: number }
+  | SessionScanUpdate
   | { type: "complete"; session: Omit<SessionDetail, "entries"> }
   | { type: "error"; error: string };
 
@@ -117,6 +45,14 @@ async function sessionRequest<T>(url: string, init: RequestInit = {}): Promise<T
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? "Session request failed.");
   return data as T;
+}
+
+// Full-text search sees new files immediately, even when the catalog is cached.
+async function includeSearchHits(catalog: SessionCatalog, paths: string[], signal: AbortSignal) {
+  const indexed = new Set(catalog.sessions.map(file => file.path));
+  return paths.some(path => !indexed.has(path))
+    ? sessionRequest<SessionCatalog>("/api/sessions?refresh=1", { signal })
+    : catalog;
 }
 
 function duration(value: number) {
@@ -168,7 +104,7 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, matched }: { entr
       <span className={cn("mt-1 hidden size-8 shrink-0 place-items-center rounded-lg sm:grid", assistant ? "bg-accent text-accent-foreground" : "bg-primary text-primary-foreground")}>{assistant ? <Bot className="size-4" /> : <User className="size-4" />}</span>
       <div className={cn("min-w-0 flex-1 rounded-2xl border px-4 py-3 sm:flex-initial sm:max-w-[88%]", assistant ? "border-border bg-card" : "border-primary/20 bg-accent/60", matched && "border-amber-300 bg-amber-50/70 ring-2 ring-amber-200/70 dark:border-amber-400/40 dark:bg-amber-400/10 dark:ring-amber-400/20")}>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1"><span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">{assistant ? entry.phase === "final_answer" ? "Assistant · final" : "Assistant" : "User"}{matched && <Badge className="border-amber-200 bg-amber-100 dark:border-amber-400/25 dark:bg-amber-400/15 px-1.5 py-0 text-[10px] normal-case tracking-normal text-amber-800 dark:text-amber-200">match</Badge>}</span><time className="text-[11px] text-muted-foreground">{formatDate(entry.timestamp)}</time></div>
-        <div className="memory-markdown text-[13px] leading-6 text-foreground"><ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.text}</ReactMarkdown></div>
+        <div className="memory-markdown text-[13px] leading-6 text-foreground"><ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: MarkdownImage }}>{entry.text}</ReactMarkdown></div>
         {entry.truncated && <p className="mt-2 text-[11px] font-medium text-amber-700 dark:text-amber-300">Long message truncated for display.</p>}
       </div>
     </div>
@@ -281,15 +217,21 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
   }, [loadSession, session?.path]);
 
   useEffect(() => {
-    sessionRequest<SessionCatalog>("/api/sessions")
-      .then(async (next) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    sessionRequest<SessionCatalog>("/api/sessions", { signal })
+      .then(async (cached) => {
+        const next = initialPath ? await includeSearchHits(cached, [initialPath], signal) : cached;
+        if (signal.aborted) return;
         setCatalog(next);
-        const initial = initialPath ? next.sessions.find((candidate) => candidate.path === initialPath) : next.sessions[0];
-        if (initial) await loadSession(initial.path);
-        else if (initialPath) setMessage({ kind: "error", text: `${initialPath} no longer exists. Refresh search and try again.` });
+        const path = initialPath || next.sessions[0]?.path;
+        if (path) await loadSession(path);
       })
-      .catch((error) => setMessage({ kind: "error", text: error instanceof Error ? error.message : "Could not load Codex sessions." }))
-      .finally(() => setLoading(false));
+      .catch((error) => {
+        if (!signal.aborted) setMessage({ kind: "error", text: error instanceof Error ? error.message : "Could not load Codex sessions." });
+      })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [initialPath, loadSession]);
 
   useEffect(() => () => {
@@ -394,10 +336,16 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
     const controller = new AbortController(); searchAbort.current = controller;
     setSearching(true); setMessage(null);
     try {
-      const data = await sessionRequest<{ results: SessionSummary[] }>(`/api/sessions/search?q=${encodeURIComponent(needle)}`, { signal: controller.signal });
+      const data = await sessionRequest<{ results: SessionSummary[]; unreadable?: string[] }>(`/api/sessions/search?q=${encodeURIComponent(needle)}`, { signal: controller.signal });
+      if (controller.signal.aborted || !catalog) return;
+      const next = await includeSearchHits(catalog, data.results.map(file => file.path), controller.signal);
       if (controller.signal.aborted) return;
+      if (next !== catalog) setCatalog(next);
       setSearchResults(data.results);
-      setMessage({ kind: "success", text: data.results.length === 100 ? "Showing up to 100 matching sessions." : `${formatNumber(data.results.length)} matching sessions found.` });
+      const text = data.results.length === 100 ? "Showing up to 100 matching sessions." : `${formatNumber(data.results.length)} matching sessions found.`;
+      setMessage(data.unreadable?.length
+        ? { kind: "error", text: `${text} Skipped ${data.unreadable.length} unreadable files.` }
+        : { kind: "success", text });
     } catch (error) {
       if (!controller.signal.aborted) setMessage({ kind: "error", text: error instanceof Error ? error.message : "Session search failed." });
     } finally { if (!controller.signal.aborted) setSearching(false); }
@@ -408,6 +356,7 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
     setQuery(""); setSearchResults(null); setMessage(null);
   }
 
+  const calendar = useMemo(() => sessionCalendar(catalog?.sessions ?? []), [catalog]);
   const projects = useMemo(() => catalog ? [...new Set(catalog.sessions.map((item) => item.project))].sort() : [], [catalog]);
   const contentPaths = useMemo(() => searchResults ? new Set(searchResults.map((item) => item.path)) : undefined, [searchResults]);
   const matchingPaths = useMemo(() => matchingSessionPaths(catalog?.sessions ?? [], {
@@ -460,13 +409,17 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
         <div className="flex shrink-0 flex-wrap items-center gap-3 self-start"><span className="whitespace-nowrap text-xs text-muted-foreground">Last indexed {formatDate(catalog.indexedAt)}</span><Button variant="outline" size="sm" onClick={refreshCatalog} disabled={loading}><RefreshCw className={cn("size-3.5", loading && "animate-spin")} />Refresh index</Button></div>
       </div>
 
-      <p className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground"><span><b className="font-medium text-foreground">{formatNumber(catalog.totals.sessions)}</b> sessions</span><span>{formatBytes(catalog.totals.bytes)}</span><span>{catalog.totals.projects} projects</span><span>{catalog.totals.activeDays} active days</span></p>
+      <p className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground"><span><b className="font-medium text-foreground">{formatNumber(catalog.totals.sessions)}</b> sessions</span><span>{formatBytes(catalog.totals.bytes)}</span><span>{catalog.totals.projects} projects</span><span>{calendar.activeDays} active days</span></p>
 
+      {!!catalog.unreadable?.length && <details className="rounded-lg border border-amber-400/40 p-3 text-xs">
+        <summary className="cursor-pointer">Index incomplete. Skipped {catalog.unreadable.length} unreadable session files.</summary>
+        <ul className="mt-2 break-all font-mono">{catalog.unreadable.map(path => <li key={path}>{path}</li>)}</ul>
+      </details>}
       {message && <div role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm", message.kind === "success" ? "border-emerald-200 bg-emerald-50 dark:border-emerald-400/25 dark:bg-emerald-400/10 text-emerald-700 dark:text-emerald-300" : "border-destructive/25 bg-destructive/8 text-destructive")}><span className="flex min-w-0 items-start gap-2 break-words">{message.kind === "success" ? <CheckCircle2 className="size-4" /> : <AlertTriangle className="size-4" />}{message.text}</span><button onClick={() => setMessage(null)} aria-label="Dismiss message" className="grid size-6 shrink-0 place-items-center rounded-md hover:bg-background/50"><X className="size-4" /></button></div>}
 
       <div className="grid min-w-0 gap-5">
         <ModuleSidebar id="session-browser" active={active} label="Browse sessions" selectionKey={browserSelection}><Card className="min-w-0 overflow-hidden lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:rounded-none lg:border-0 lg:bg-transparent lg:shadow-none">
-          <CardHeader className="border-b p-4"><div className="flex items-start justify-between gap-2"><div><CardTitle className="text-sm">Sessions</CardTitle><CardDescription>{searchResults ? `${visibleSessions.length} search results` : `${visibleSessions.length} indexed sessions`}</CardDescription></div><div className="sidebar-form-border flex rounded-lg border bg-muted/50 p-0.5"><button type="button" aria-pressed={archiveView === "list"} onClick={() => setArchiveView("list")} className={cn("flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium", archiveView === "list" && "bg-card text-foreground shadow-sm")}><List className="size-3" />List</button><button type="button" aria-pressed={archiveView === "tree"} onClick={() => setArchiveView("tree")} className={cn("flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium", archiveView === "tree" && "bg-card text-foreground shadow-sm")}><GitBranch className="size-3" />Tree</button></div></div><form onSubmit={search} className="flex gap-2 pt-2"><div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search session contents" minLength={3} maxLength={200} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search session contents…" className="sidebar-form-border pl-9 pr-8" />{query && <button type="button" onClick={clearSearch} aria-label="Clear session search" className="absolute right-1 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted"><X className="size-3.5" /></button>}</div><Button type="submit" size="icon" variant="outline" disabled={searching} aria-label="Search sessions" className="sidebar-form-border">{searching ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}</Button></form><p className="text-[11px] leading-4 text-muted-foreground">Enter 3+ characters. Searches may take up to 20 seconds.</p><div className="grid gap-2 pt-1"><select value={project} onChange={(event) => setProject(event.target.value)} aria-label="Filter sessions by project" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All projects</option>{projects.map((item) => <option key={item} value={item}>{item}</option>)}</select><select value={month} onChange={(event) => setMonth(event.target.value)} aria-label="Filter sessions by month" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All months</option>{catalog.months.map((item) => <option key={item.month} value={item.month}>{monthLabel(item.month)}</option>)}</select><select value={provenance} onChange={(event) => setProvenance(event.target.value as "All" | SessionProvenance)} aria-label="Filter sessions by provenance" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All origins</option>{Object.entries(provenanceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>{hasActiveFilters && <button type="button" onClick={() => { setProject("All"); setMonth("All"); setProvenance("All"); clearSearch(); }} className="mt-1 text-left text-xs font-medium text-accent-foreground underline underline-offset-4">Reset filters</button>}</CardHeader>
+          <CardHeader className="border-b p-4"><div className="flex items-start justify-between gap-2"><div><CardTitle className="text-sm">Sessions</CardTitle><CardDescription>{searchResults ? `${visibleSessions.length} search results` : `${visibleSessions.length} indexed sessions`}</CardDescription></div><div className="sidebar-form-border flex rounded-lg border bg-muted/50 p-0.5"><button type="button" aria-pressed={archiveView === "list"} onClick={() => setArchiveView("list")} className={cn("flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium", archiveView === "list" && "bg-card text-foreground shadow-sm")}><List className="size-3" />List</button><button type="button" aria-pressed={archiveView === "tree"} onClick={() => setArchiveView("tree")} className={cn("flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium", archiveView === "tree" && "bg-card text-foreground shadow-sm")}><GitBranch className="size-3" />Tree</button></div></div><form onSubmit={search} className="flex gap-2 pt-2"><div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search session contents" minLength={3} maxLength={200} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search session contents…" className="sidebar-form-border pl-9 pr-8" />{query && <button type="button" onClick={clearSearch} aria-label="Clear session search" className="absolute right-1 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted"><X className="size-3.5" /></button>}</div><Button type="submit" size="icon" variant="outline" disabled={searching} aria-label="Search sessions" className="sidebar-form-border">{searching ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}</Button></form><p className="text-[11px] leading-4 text-muted-foreground">Enter 3+ characters. Searches may take up to 20 seconds.</p><div className="grid gap-2 pt-1"><select value={project} onChange={(event) => setProject(event.target.value)} aria-label="Filter sessions by project" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All projects</option>{projects.map((item) => <option key={item} value={item}>{item}</option>)}</select><select value={month} onChange={(event) => setMonth(event.target.value)} aria-label="Filter sessions by month" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All months</option>{calendar.months.map((item) => <option key={item.month} value={item.month}>{monthLabel(item.month)}</option>)}</select><select value={provenance} onChange={(event) => setProvenance(event.target.value as "All" | SessionProvenance)} aria-label="Filter sessions by provenance" className="sidebar-form-border h-8 min-w-0 rounded-lg border bg-card px-2 text-xs text-foreground"><option value="All">All origins</option>{Object.entries(provenanceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>{hasActiveFilters && <button type="button" onClick={() => { setProject("All"); setMonth("All"); setProvenance("All"); clearSearch(); }} className="mt-1 text-left text-xs font-medium text-accent-foreground underline underline-offset-4">Reset filters</button>}</CardHeader>
           <CardContent
             className="scrollbar-thin max-h-72 overflow-y-auto p-2 lg:min-h-0 lg:max-h-none lg:flex-1"
 

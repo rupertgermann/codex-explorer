@@ -2,7 +2,7 @@
 // codex-insights-2026-09-10-1013. All times are Unix seconds; cache/reasoning are subsets.
 export const TOKEN_FIELDS = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"] as const;
 export type Tokens = Record<typeof TOKEN_FIELDS[number], number>;
-export type Dimensions = { model: string; effort: string; speed: "fast" | "normal" | "unknown" };
+export type Dimensions = { model: string; effort: string; speed: "fast" | "normal" | "ultrafast" | "unknown" };
 export type UsageEvent = Dimensions & { t: number; sessionId: string; turn: string; usage: Tokens; source: string; line: number; responseId?: string };
 export type ActivityInterval = Dimensions & { sessionId: string; turn?: string; start: number; end: number; partial: boolean };
 export type UsageSession = { id: string; title: string; project: string; parent: string; sources: string[] };
@@ -13,6 +13,16 @@ export type UsageData = {
   coverage: { files: number; scanned: number; skippedRecords: number; invalidUsage: number; missingTime: number; duplicateEvents: number; rewrittenSessions: number; undatedUsage: number };
 };
 export type UsageFilter = { model?: string; effort?: string; speed?: string; sessionId?: string };
+
+// Reports allocate one bucket for every hour, including hours without activity.
+export function usageRangeError(since: number, until: number) {
+  const firstYear = new Date(since * 1000).getFullYear(), lastYear = new Date(until * 1000).getFullYear();
+  if (!Number.isFinite(since) || !Number.isFinite(until) || since >= until || !(firstYear >= 1 && lastYear <= 9999))
+    return "Choose a valid start and a later end.";
+  if (until - since > 3660 * 86400) return "Choose a report period of 3,660 days or less.";
+  return null;
+}
+
 export type UsageBucket = Tokens & { start: number; end: number; activeSeconds: number; rootTokens: number; subagentTokens: number; series: Record<string, number> };
 export type QuotaSegment = { cycle: number; points: [number, number][] };
 export type QuotaWindow = { cycle: number; start: number; end: number; startPercent: number; endPercent: number; category: string; sessionId: string | null; dimensions: Dimensions | null; observedPp: number; firstSource: string; firstLine: number; lastSource: string; lastLine: number };

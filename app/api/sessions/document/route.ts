@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 export async function GET(request: NextRequest) {
   try {
     const path = request.nextUrl.searchParams.get("path") ?? "";
-    const session = await new SessionRepository().read(path);
+    const session = await new SessionRepository().read(path, request.signal);
     return NextResponse.json(session, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return NextResponse.json(

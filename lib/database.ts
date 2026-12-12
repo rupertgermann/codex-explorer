@@ -46,7 +46,17 @@ export type DatabaseInfo = {
   size: number;
   modifiedAt: number;
   journalMode: string;
+  rowCountsEstimated: boolean;
   tables: TableInfo[];
+};
+
+type ChartPoint = { name: string; value: number };
+export type DatabaseAnalysis = {
+  metrics: Pick<DatabaseInfo, "size" | "modifiedAt"> & { tables: number; rows: number };
+  storageOnly: boolean;
+  activity: ChartPoint[] | null;
+  breakdown: ChartPoint[] | null;
+  insight: string;
 };
 
 const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), ".codex");
@@ -110,8 +120,8 @@ function safeScalar(db: DatabaseSync, sql: string): number | null {
   }
 }
 
-function tableEstimate(db: DatabaseSync, table: string, fileSize: number) {
-  if (fileSize < 200 * 1024 * 1024) {
+function tableEstimate(db: DatabaseSync, table: string, estimate: boolean) {
+  if (!estimate) {
     return safeScalar(db, `SELECT COUNT(*) FROM ${quoteIdentifier(table)}`);
   }
 
@@ -151,8 +161,10 @@ export function inspectDatabase(path: string): DatabaseInfo {
     );
     const journal = safeRows<{ journal_mode: string }>(db, "PRAGMA journal_mode")[0]?.journal_mode ?? "unknown";
 
+    const rowCountsEstimated = file.size >= 200 * 1024 * 1024;
     const tables = schemas.map((schema) => {
-      const columns = safeRows<ColumnInfo>(db, `PRAGMA table_info(${quoteIdentifier(schema.name)})`);
+      // Include generated columns (2 and 3), but exclude virtual-table internals (1).
+      const columns = safeRows<ColumnInfo>(db, 'SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_xinfo(?) WHERE hidden != 1', schema.name);
       const foreignKeys = safeRows<ForeignKeyInfo>(db, `PRAGMA foreign_key_list(${quoteIdentifier(schema.name)})`);
       const indexes = safeRows<{ name: string }>(db, `PRAGMA index_list(${quoteIdentifier(schema.name)})`).map((index) => index.name);
       return {
@@ -161,7 +173,7 @@ export function inspectDatabase(path: string): DatabaseInfo {
         columns,
         foreignKeys,
         indexes,
-        rowEstimate: tableEstimate(db, schema.name, file.size),
+        rowEstimate: tableEstimate(db, schema.name, rowCountsEstimated),
         allocatedBytes: allocations.get(schema.name) ?? null,
       };
     });
@@ -176,6 +188,7 @@ export function inspectDatabase(path: string): DatabaseInfo {
       size: file.size,
       modifiedAt: file.mtimeMs,
       journalMode: journal,
+      rowCountsEstimated,
       tables,
     };
   } finally {

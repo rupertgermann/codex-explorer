@@ -91,22 +91,23 @@ const ALLOWED_ROOT_FILES = new Map<string, ForgetSectionKind>([
 const TOMBSTONE_MARKER = "codex-explorer-forget:";
 
 function canonical(content: string) {
-  return content
+  const text = content
     .replace(/^\s*-\s*/, "")
-    .replace(/\[(?:Task\s+\d+|ad-hoc note)\]/gi, "")
-    .replace(/(?<![\p{L}\p{N}])(?:\/[\p{L}\p{N}.@+_-]+){2,}/gu, " ")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .toLocaleLowerCase();
+    .replace(/(?:\[(?:Task\s+\d+|ad-hoc note)\]\s*)+$/i, "")
+    .trim().replace(/\r?\n\s*/g, " ");
+  // Path case, separators and punctuation can identify different projects.
+  if (/[/\\]/.test(text)) return text;
+  return text.replace(/[^\p{L}\p{N}]+/gu, " ").trim().toLocaleLowerCase();
 }
 
 function significantTerms(content: string) {
-  return new Set(canonical(content).split(" ").filter((term) => term.length >= 4));
+  const words = content.replace(/(?<![\p{L}\p{N}])(?:\/[\p{L}\p{N}.@+_-]+){2,}/gu, " ");
+  return new Set(words.toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).filter((term) => term.length >= 4));
 }
 
 function matchCandidate(section: ForgetSection, target: string, selectedContent: string, threshold = 0.6): ForgetSection | null {
   const candidate = canonical(section.content);
-  if (candidate === target) return { ...section, match: "exact", signals: ["exact normalized text"] };
+  if (target && candidate === target) return { ...section, match: "exact", signals: ["exact normalized text"] };
   const targetTerms = significantTerms(target);
   const candidateTerms = significantTerms(candidate);
   const shared = [...targetTerms].filter((term) => candidateTerms.has(term)).length;
@@ -117,7 +118,10 @@ function matchCandidate(section: ForgetSection, target: string, selectedContent:
 }
 
 function matchAny(section: ForgetSection, targets: Set<string>, signals: string[] = [], threshold = 0.6) {
+  const candidate = canonical(section.content);
   for (const target of targets) {
+    // Only the explicit source picker may propose matches across different paths.
+    if (candidate !== target && (/[/\\]/.test(candidate) || /[/\\]/.test(target))) continue;
     const match = matchCandidate(section, target, "", threshold);
     if (match) return { ...match, signals: [...new Set([...(match.signals ?? []), ...signals])] };
   }
@@ -129,10 +133,14 @@ function taskAt(content: string, offset: number, headingLevel: 2 | 3) {
   return matches.findLast((match) => (match.index ?? 0) <= offset)?.[1] ?? null;
 }
 
+function* threadReferences(content: string) {
+  for (const match of content.matchAll(/thread_id\s*[:=]\s*([a-z0-9_-]+)/gi)) yield match[1];
+  for (const match of content.matchAll(/rollout-[^\s)]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/gi)) yield match[1];
+}
+
 function durableProvenance(content: string, sections: ForgetSection[]) {
   const rolloutPaths = new Set<string>();
   const threadIds = new Set<string>();
-  const taskNumbers = new Set<string>();
   const groupStarts = [...content.matchAll(/^# Task Group:/gm)].map((match) => match.index ?? 0);
 
   for (const section of sections) {
@@ -143,18 +151,16 @@ function durableProvenance(content: string, sections: ForgetSection[]) {
     const containingTask = taskAt(group, section.startOffset - groupStart, 2);
     if (containingTask) taggedTasks.add(containingTask);
     for (const taskNumber of taggedTasks) {
-      taskNumbers.add(taskNumber);
       const taskStart = group.search(new RegExp(`^## Task ${taskNumber}\\b`, "m"));
       if (taskStart < 0) continue;
       const afterTask = group.slice(taskStart);
       const nextTask = afterTask.slice(1).search(/^## Task \d+\b/m);
       const task = nextTask < 0 ? afterTask : afterTask.slice(0, nextTask + 1);
       for (const match of task.matchAll(/rollout_summaries\/[^\s)]+\.md/g)) rolloutPaths.add(match[0]);
-      for (const match of task.matchAll(/thread_id=([a-z0-9-]+)/gi)) threadIds.add(match[1]);
-      for (const match of task.matchAll(/rollout-[^\s)]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/gi)) threadIds.add(match[1]);
+      for (const id of threadReferences(task)) threadIds.add(id);
     }
   }
-  return { rolloutPaths, threadIds, taskNumbers };
+  return { rolloutPaths, threadIds };
 }
 
 function kindFor(path: string): ForgetSectionKind | null {
@@ -268,7 +274,7 @@ function projectGroups(content: string) {
     const directories = workingDirectories
       .filter((directory): directory is string => directory !== null);
     const paths = [...section.content.matchAll(/(?:rollout_summaries|extensions\/ad_hoc\/notes)\/[^\s)\]`]+\.md/g)].map((match) => match[0]);
-    const threadIds = [...section.content.matchAll(/thread_id\s*[:=]\s*([a-z0-9-]+)/gi)].map((match) => match[1]);
+    const threadIds = [...threadReferences(section.content)];
     return { section, directories, invalidDirectory: workingDirectories.includes(null), paths, threadIds };
   });
 }
@@ -302,8 +308,8 @@ export class MemoryForgetService {
   readonly backupRoot: string;
 
   constructor(root: string, backupRoot = join(dirname(resolve(root)), "memory-forget-backups")) {
-    this.root = resolve(root);
-    this.backupRoot = resolve(backupRoot);
+    this.root = resolve(/* turbopackIgnore: true */ root);
+    this.backupRoot = resolve(/* turbopackIgnore: true */ backupRoot);
     if (this.backupRoot === this.root || this.backupRoot.startsWith(`${this.root}${sep}`)) {
       throw new Error("Forget backups must be stored outside the Memory corpus.");
     }
@@ -325,34 +331,44 @@ export class MemoryForgetService {
     const confirmed = selection.confirmedDurableIds?.length
       ? durableCandidates.filter((section) => selection.confirmedDurableIds?.includes(section.id))
       : durableCandidates.length === 1 && durableCandidates[0].match === "exact" ? durableCandidates : [];
+    if (selection.confirmedDurableIds?.length && confirmed.length !== selection.confirmedDurableIds.length) {
+      throw new MemoryConflictError("A selected source changed. Refresh the preview and confirm the sources again.");
+    }
     const actionable = confirmed.length > 0;
     const reason = durableCandidates.length === 0
       ? "No durable Memory match was found."
       : actionable ? null : "Confirm the exact durable Memory sections to forget.";
 
     const sourceTargets = new Set([target, ...confirmed.map((section) => canonical(section.content))]);
-    const related = actionable ? this.relatedSections(sourceTargets, confirmed, selected.content, durableDocument.content) : [];
-    const durableSections = confirmed.map((section) => durableTaskGroup(durableDocument.content, section));
+    const unconfirmed = durableCandidates.filter(candidate => !confirmed.includes(candidate));
+    const durableSections = confirmed.map(section => {
+      const group = durableTaskGroup(durableDocument.content, section);
+      return unconfirmed.some(other => other.startOffset >= group.startOffset && other.endOffset <= group.endOffset)
+        ? section : group;
+    });
+    const contents = actionable ? this.contents() : new Map<string, string>();
+    const related = actionable ? this.relatedSections(contents, sourceTargets, confirmed, selected.content, durableDocument.content) : [];
     const kindOrder: ForgetSectionKind[] = ["summary", "durable", "raw", "rollout", "ad-hoc"];
     const sections = [selected, ...durableSections, ...related]
       .filter((section, index, all) => all.findIndex(({ id }) => id === section.id) === index)
       .sort((left, right) => kindOrder.indexOf(left.kind) - kindOrder.indexOf(right.kind) || left.path.localeCompare(right.path));
 
+    const shared = this.protectSharedEvidence(contents, sections, sourceTargets);
     return {
       fingerprint: memoryHash(target),
       target,
       targets: [...sourceTargets],
-      actionable,
-      reason,
+      actionable: actionable && !shared.reason,
+      reason: reason ?? shared.reason,
       selection,
       durableCandidates,
-      sections,
+      sections: shared.sections,
     };
   }
 
   async previewProject(selection: ProjectForgetSelection, database?: DatabaseSync): Promise<ProjectForgetPlan> {
     const repository = new MemoryRepository(this.root);
-    const documents = repository.catalog().files.map(({ path }) => repository.read(path));
+    const documents = repository.paths().map(path => repository.read(path));
     const contents = new Map(documents.map(({ path, content }) => [path, content]));
     const durable = contents.get("MEMORY.md") ?? "";
     const groups = projectGroups(durable);
@@ -384,6 +400,12 @@ export class MemoryForgetService {
       blockers.push("Enter one absolute project directory.");
       return { ...plan, reason: blockers[0] };
     }
+    if (directory === dirname(directory)) {
+      blockers.push("Project Forget cannot target the filesystem root.");
+      return { ...plan, reason: blockers[0] };
+    }
+    const unresolved = sessions.find(session => session.incompleteMetadata);
+    if (unresolved) blockers.push("Session metadata could not be verified for " + unresolved.path + ".");
 
     const selected = groups.filter((group) => group.directories.length > 0 && group.directories.every((cwd) => insideProject(cwd, directory)));
     const outside = groups.filter((group) => !selected.includes(group));
@@ -515,6 +537,9 @@ export class MemoryForgetService {
             plan.database.rows.push(row as Record<string, string | number | null>);
           }
         }
+        if (!scoped.length && rows.length && rows.length === plan.database.rows.length) {
+          blockers.push("This directory covers every active Memory database row. Project Forget cannot erase the complete corpus.");
+        }
         const { dev, ino } = statSync(databasePaths[0]);
         plan.database.expectedHash = memoryHash(JSON.stringify({ path: databasePaths[0], dev, ino, rows: plan.database.rows }));
       } catch (error) {
@@ -529,6 +554,14 @@ export class MemoryForgetService {
     return plan;
   }
 
+  private verifiedPlan(plan: ForgetPlan) {
+    const fresh = this.preview(plan.selection);
+    if (!fresh.actionable || fresh.fingerprint !== plan.fingerprint || fresh.sections.map(({ id }) => id).join() !== plan.sections.map(({ id }) => id).join()) {
+      throw new MemoryConflictError("The Forget plan no longer matches the Memory corpus. Refresh its preview.");
+    }
+    return fresh;
+  }
+
   async apply(plan: ForgetPlan | ProjectForgetPlan, confirmedDirectory?: string): Promise<ForgetResult> {
     if ("kind" in plan) {
       if (confirmedDirectory !== plan.directory) throw new Error("Confirm the exact project directory before applying its Forget plan.");
@@ -538,11 +571,7 @@ export class MemoryForgetService {
       }
     } else {
       if (!plan.actionable || !plan.sections.some(({ kind }) => kind === "durable")) throw new Error("The Forget plan is not confirmed.");
-      const fresh = this.preview(plan.selection);
-      if (fresh.fingerprint !== plan.fingerprint || fresh.sections.map(({ id }) => id).join() !== plan.sections.map(({ id }) => id).join()) {
-        throw new MemoryConflictError("The Forget plan no longer matches the Memory corpus. Refresh its preview.");
-      }
-      plan = fresh;
+      plan = this.verifiedPlan(plan);
     }
     const project = "kind" in plan ? plan : null;
     const byPath = Map.groupBy(plan.sections, (section) => section.path);
@@ -592,7 +621,7 @@ export class MemoryForgetService {
     }
     if (!linkedNote) outputs.set(tombstonePath, tombstone);
     if (project) {
-      const documents = new MemoryRepository(this.root).catalog().files.map(({ path }) => ({
+      const documents = new MemoryRepository(this.root).paths().map(path => ({
         path, content: outputs.get(path) ?? readFileSync(resolveMemoryMarkdownPath(this.root, path), "utf8"),
       }));
       for (const [path, content] of outputs) {
@@ -621,6 +650,7 @@ export class MemoryForgetService {
       if (project && JSON.stringify(await this.previewProject(project.selection, database)) !== JSON.stringify(project)) {
         throw new MemoryConflictError("The Project Forget plan became stale during backup. Refresh its preview.");
       }
+      if (!("kind" in plan)) this.verifiedPlan(plan);
       for (const [path, content] of outputs) {
         const expected = originals.has(path) ? memoryHash(originals.get(path) ?? "") : undefined;
         const absolute = this.safeNewPath(path);
@@ -643,14 +673,18 @@ export class MemoryForgetService {
         written.push(path);
       }
       if (database && project) {
+        const remove = database.prepare("DELETE FROM stage1_outputs WHERE thread_id = ?");
         for (const row of project.database.rows) {
-          if (database.prepare("DELETE FROM stage1_outputs WHERE thread_id = ?").run(row.thread_id).changes !== 1) {
+          if (remove.run(row.thread_id).changes !== 1) {
             throw new MemoryConflictError("A targeted Memory database row changed before deletion.");
           }
         }
         const remaining = database.prepare("SELECT * FROM stage1_outputs ORDER BY thread_id").all();
         const expected = originalRows.filter((row) => !project.matchedSessionIds.includes(String(row.thread_id)));
-        if (JSON.stringify(remaining) !== JSON.stringify(expected)
+        // This fresh connection should only have the approved deletes, including any trigger or cascade effects.
+        const changes = database.prepare("SELECT total_changes() AS n").get();
+        if (changes?.n !== project.database.rows.length
+          || JSON.stringify(remaining) !== JSON.stringify(expected)
           || originalJobs !== null && JSON.stringify(database.prepare("SELECT * FROM jobs").all()) !== originalJobs) {
           throw new Error("Database verification found changes outside the targeted Memory rows.");
         }
@@ -732,25 +766,25 @@ export class MemoryForgetService {
     return { status: resurfaced.length ? "resurfaced" as const : "suppressed" as const, resurfaced };
   }
 
-  private relatedSections(targets: Set<string>, durable: ForgetSection[], summaryContent: string, durableContent: string) {
+  private relatedSections(files: Map<string, string>, targets: Set<string>, durable: ForgetSection[], summaryContent: string, durableContent: string) {
     const provenance = durableProvenance(durableContent, durable);
-    const exact = this.allSections()
+    const bullets = this.allSections(files);
+    const exact = bullets
       .filter((section) => section.kind !== "summary" && section.kind !== "durable")
       .map((section) => targets.has(canonical(section.content)) ? { ...section, match: "exact" as const, signals: ["exact normalized text"] } : null);
-    const repository = new MemoryRepository(this.root);
-    const files = new Set(repository.catalog().files.map(({ path }) => path));
     const linked: Array<ForgetSection | null> = [];
 
     for (const path of provenance.rolloutPaths) {
-      if (!files.has(path)) continue;
-      const content = repository.read(path).content;
+      const content = files.get(path);
+      if (content === undefined) continue;
       const threadId = content.match(/^thread_id:\s*([a-z0-9-]+)/im)?.[1]
         ?? content.match(/rollout-[^\s]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/i)?.[1];
       if (threadId) provenance.threadIds.add(threadId);
+      linked.push(rangeSection(path, "rollout", content, 0, content.length, "related", ["rollout reference"]));
     }
 
-    if (files.has("raw_memories.md") && provenance.threadIds.size > 0) {
-      const content = repository.read("raw_memories.md").content;
+    const content = files.get("raw_memories.md");
+    if (content && provenance.threadIds.size > 0) {
       const threads = [...content.matchAll(/^## Thread `([^`]+)`/gm)];
       for (const [index, thread] of threads.entries()) {
         if (!provenance.threadIds.has(thread[1])) continue;
@@ -766,15 +800,9 @@ export class MemoryForgetService {
       }
     }
 
-    for (const path of provenance.rolloutPaths) {
-      if (!files.has(path)) continue;
-      const content = repository.read(path).content;
-      linked.push(rangeSection(path, "rollout", content, 0, content.length, "related", ["rollout reference"]));
-    }
-
     const hasAdHocMarker = /\[ad-hoc note\]/i.test(summaryContent) || durable.some((section) => /\[ad-hoc note\]/i.test(section.content));
     if (hasAdHocMarker) {
-      for (const section of this.allSections().filter(({ kind }) => kind === "ad-hoc")) {
+      for (const section of bullets.filter(({ kind }) => kind === "ad-hoc")) {
         linked.push(matchAny(section, targets, ["ad-hoc marker"], 0.4));
       }
     }
@@ -790,11 +818,55 @@ export class MemoryForgetService {
       && (candidate.startOffset < section.startOffset || candidate.endOffset > section.endOffset)));
   }
 
-  private allSections() {
+  // Follow references from the text that will survive, including Markdown outside the generated files.
+  private protectSharedEvidence(files: Map<string, string>, sections: ForgetSection[], targets: Set<string>) {
+    if (!sections.some(section => section.kind === "rollout" || section.kind === "raw")) return { sections, reason: null };
+    const remaining = new Map(files);
+    const wholeRollouts = new Set<string>();
+    for (const [path, ranges] of Map.groupBy(sections, section => section.path)) {
+      const text = withoutRanges(files.get(path) ?? "", ranges);
+      remaining.set(path, text);
+      if (ranges[0].kind === "rollout" && !text.trim()) wholeRollouts.add(path);
+    }
+
+    const retained = new Set<ForgetSection>();
+    const threads = new Set<string>();
+    for (const [source, text] of remaining) {
+      if (!text) continue;
+      for (const id of threadReferences(text)) threads.add(id);
+      for (const path of wholeRollouts) {
+        if (!text.split(/\r?\n/).some(line => referencesCandidate(line, source, path))) continue;
+        wholeRollouts.delete(path);
+        for (const section of sections) if (section.path === path) retained.add(section);
+        // A retained rollout may itself refer to another source or raw thread.
+        remaining.delete(path);
+        remaining.set(path, files.get(path) ?? "");
+      }
+    }
+    for (const section of sections) {
+      if (section.kind !== "raw") continue;
+      const id = section.content.match(/^## Thread `([^`]+)`/)?.[1];
+      if (id && threads.has(id)) retained.add(section);
+    }
+    let reason: string | null = null;
+    for (const section of retained) {
+      if (bulletSections(section.path, section.kind, section.content).some(bullet => matchAny(bullet, targets))) {
+        reason = "The selected Memory is still present in a shared source (" + section.path + "). Resolve its references before forgetting it.";
+        break;
+      }
+    }
+    return { sections: sections.filter(section => !retained.has(section)), reason };
+  }
+
+  private contents() {
     const repository = new MemoryRepository(this.root);
-    return repository.catalog().files.flatMap(({ path }) => {
+    return new Map(repository.paths().map(path => [path, readFileSync(resolveMemoryMarkdownPath(this.root, path), "utf8")]));
+  }
+
+  private allSections(files = this.contents()) {
+    return [...files].flatMap(([path, content]) => {
       const kind = kindFor(path);
-      return kind ? bulletSections(path, kind, repository.read(path).content) : [];
+      return kind ? bulletSections(path, kind, content) : [];
     });
   }
 

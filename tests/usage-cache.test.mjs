@@ -62,6 +62,10 @@ test("usage API restores the last successful report without scanning and replace
     assert.deepEqual(JSON.parse(restored), saved);
 
     assert.equal((await POST(request(undefined, until, since))).status, 400);
+    const excessive = await POST(request(undefined, 0, until));
+    assert.equal(excessive.status, 400);
+    assert.match((await excessive.json()).error, /3,660 days/);
+    assert.deepEqual(await (await GET()).json(), saved);
     assert.equal((await POST(request(AbortSignal.abort()))).status, 500);
     mkdirSync(join(home, "session_index.jsonl")); // A real read failure, not a stubbed generator.
     assert.equal((await POST(request())).status, 500);

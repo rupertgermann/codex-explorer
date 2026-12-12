@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { SessionRepository } from "../lib/sessions.ts";
+import { matchingSessionPaths } from "../lib/session-tree.ts";
 
 const roots = [];
 
@@ -64,6 +65,47 @@ test("reuses the session catalog until an explicit refresh", async () => {
   assert.deepEqual(cached.sessions.map((session) => session.id), ["first"]);
   assert.deepEqual(refreshed.sessions.map((session) => session.id).sort(), ["first", "second"]);
   assert.ok(refreshed.indexedAt >= first.indexedAt);
+});
+
+test("large session headers preserve identity and date, unresolved headers mark both fallbacks", async () => {
+  const root = sessionRoot(), timestamp = "2026-03-01T10:00:00Z";
+  const header = { timestamp, type: "session_meta", payload: { id: "real-id", cwd: "/work/app", base_instructions: { text: "x".repeat(132_000) } } };
+  writeSession(root, "rollout-one.jsonl", [header]);
+  const alternate = { ...header, payload: { ...header.payload, id: undefined, session_id: "real-id" } };
+  writeFileSync(join(root, "rollout-two.jsonl.zst"), zstdCompressSync(Buffer.from(JSON.stringify(alternate) + "\n")));
+  writeSession(root, "too-large.jsonl", [{ ...header, payload: { ...header.payload, padding: "y".repeat(2 * 1024 * 1024) } }]);
+  writeSession(root, "legacy.jsonl", [{ type: "event_msg", payload: { type: "user_message", message: "legacy" } }]);
+  const { sessions } = await new SessionRepository(root).catalog();
+  const rollouts = sessions.filter(file => file.path.startsWith("rollout-"));
+  assert.equal(rollouts.length, 2);
+  for (const file of rollouts) {
+    assert.equal(file.id, "real-id");
+    assert.equal(file.startedAt, Date.parse(timestamp));
+    assert.equal(file.project, "app");
+    assert.ok(!file.incompleteMetadata && !file.estimatedStart);
+  }
+  const unresolved = sessions.find(file => file.path === "too-large.jsonl");
+  assert.ok(unresolved.incompleteMetadata && unresolved.estimatedStart);
+  const legacy = sessions.find(file => file.path === "legacy.jsonl");
+  assert.ok(!legacy.incompleteMetadata && legacy.estimatedStart);
+});
+
+test("month filtering and active days follow the local calendar at midnight", async () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Europe/Berlin";
+  try {
+    const root = sessionRoot();
+    for (const [id, timestamp] of [["early", "2026-03-31T22:30:00Z"], ["late", "2026-04-01T12:30:00Z"]]) {
+      writeSession(root, id + ".jsonl", [{ type: "session_meta", timestamp, payload: { id } }]);
+    }
+    const catalog = await new SessionRepository(root).catalog();
+    assert.deepEqual(catalog.months.map(row => row.month), ["2026-04"]);
+    assert.equal(catalog.totals.activeDays, 1);
+    assert.equal(matchingSessionPaths(catalog.sessions, { month: "2026-04" }).size, 2);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
 });
 
 test("classifies user, Codex, automation, and legacy session provenance", async () => {
@@ -223,17 +265,37 @@ test("searches session contents and rejects paths outside the session root", asy
   await assert.rejects(() => repository.read("not-json.txt"), { name: "SessionPathError" });
 });
 
-test("treats punctuation in session search as literal text", async () => {
+test("keeps literal matches and message roles across read boundaries", async () => {
   const root = sessionRoot();
   writeSession(root, "2026/08/literal.jsonl", [
     { type: "session_meta", payload: { id: "literal", cwd: "/work/literal" } },
-    { type: "event_msg", payload: { type: "user_message", message: "Keep [needle]+ literal." } },
+    { type: "event_msg", metadata: "x".repeat(90_000), payload: { type: "user_message", message: "Keep [needle]+ literal." } },
   ]);
 
   const results = await new SessionRepository(root).search("[needle]+");
 
   assert.deepEqual(results.map((session) => session.id), ["literal"]);
+  assert.equal(results[0].matches[0].kind, "user");
   assert.equal(results[0].matches[0].excerpt, "Keep [needle]+ literal.");
+});
+
+test("plain search retains a bounded match across a byte boundary on a multi-megabyte line", async () => {
+  const root = sessionRoot();
+  const header = JSON.stringify({ type: "session_meta", payload: { id: "large" } }) + "\n";
+  writeFileSync(join(root, "large.jsonl"), header + "x".repeat(4 * 1024 * 1024 - header.length - 4) + "needle 🦊" + "z".repeat(500_000));
+  const [result] = await new SessionRepository(root).search("needle 🦊");
+  assert.equal(result.matches[0].line, 2);
+  assert.match(result.matches[0].excerpt, /needle 🦊/);
+  assert.ok(result.matches[0].excerpt.length < 300);
+});
+
+test("search aborts before launch and while the child process is running", async () => {
+  const repository = new SessionRepository(sessionRoot());
+  await assert.rejects(repository.search("needle", { signal: AbortSignal.abort() }), { name: "AbortError" });
+  const controller = new AbortController();
+  const pending = repository.search("needle", { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
 });
 
 test("caps broad session searches at the newest 100 files", async () => {
@@ -381,6 +443,7 @@ test("compressed sessions share catalog, transcript, search and decoded raw pagi
   const empty = await repository.rawPage(path, { offset: content.length + 100 });
   assert.equal(empty.offset, content.length);
   assert.equal(empty.text, "");
+  await assert.rejects(repository.read(path, AbortSignal.abort()), { name: "AbortError" });
   await assert.rejects(repository.scanFull(path, undefined, AbortSignal.abort()), { name: "AbortError" });
 });
 

@@ -5,6 +5,7 @@
   "type": "module",
   "license": "MIT",
   "overrides": {
+    "minimatch@10": "11.0.12",
     "qs": "6.16.1"
   },
   "scripts": {

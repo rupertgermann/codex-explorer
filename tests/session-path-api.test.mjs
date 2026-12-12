@@ -14,6 +14,7 @@ registerHooks({
 });
 
 const { NextRequest } = await import("next/server.js");
+const { SessionRepository } = await import("../lib/sessions.ts");
 const routes = await Promise.all(["document", "transcript", "raw"].map(async (name) => ({
   name, GET: (await import(`../app/api/sessions/${name}/route.ts`)).GET,
 })));
@@ -40,6 +41,21 @@ function writeSession(directory, filename, message) {
 async function request(route, path) {
   return route.GET(new NextRequest(`http://localhost/api/sessions/${route.name}?${new URLSearchParams({ path })}`));
 }
+
+test("archive and search keep readable files and report bad compressed files without weakening strict inspection", async t => {
+  const { root } = archive(t);
+  writeSession(root, "healthy.jsonl", "healthy conversation");
+  writeFileSync(join(root, "broken.jsonl.zst"), "invalid compressed data");
+  const { GET: catalog } = await import("../app/api/sessions/route.ts");
+  const { GET: search } = await import("../app/api/sessions/search/route.ts");
+  const list = await (await catalog(new NextRequest("http://localhost/api/sessions"))).json();
+  const result = await (await search(new NextRequest("http://localhost/api/sessions/search?q=healthy"))).json();
+  assert.deepEqual(list.unreadable, ["broken.jsonl.zst"]);
+  assert.deepEqual(list.sessions.map(s => s.path), ["healthy.jsonl"]);
+  assert.deepEqual(result.unreadable, list.unreadable);
+  assert.deepEqual(result.results.map(s => s.path), ["healthy.jsonl"]);
+  await assert.rejects(new SessionRepository(root).catalog());
+});
 
 test("session content endpoints reject ancestor links escaping to a sibling with the archive prefix", async (t) => {
   const { directory, root } = archive(t);

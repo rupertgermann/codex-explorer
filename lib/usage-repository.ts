@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { atomicMemoryWrite } from "./memory.ts";
 import { SessionRepository, sessionFileKey } from "./sessions.ts";
 import { pruneUsageTelemetry, scanUsageTelemetry } from "./usage-telemetry.ts";
-import { TOKEN_FIELDS, dimensionKey, emptyTokens, type ActivityInterval, type Dimensions, type Tokens, type UsageData, type UsageEvent } from "./usage-report.ts";
+import { TOKEN_FIELDS, dimensionKey, emptyTokens, usageRangeError, type ActivityInterval, type Dimensions, type Tokens, type UsageData, type UsageEvent } from "./usage-report.ts";
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const string = (value: unknown) => typeof value === "string" ? value : "";
@@ -18,12 +18,13 @@ function dimensions(payload: Record<string, unknown>, previous: Dimensions): Dim
   const tier = Object.hasOwn(payload, "service_tier") ? payload.service_tier : payload.speed;
   return { model: string(payload.model) || string(settings.model) || previous.model,
     effort: string(payload.effort) || string(payload.reasoning_effort) || string(settings.reasoning_effort) || previous.effort,
-    speed: tier === undefined ? previous.speed : tier === "priority" || tier === "fast" ? "fast" : tier === "default" || tier === "normal" ? "normal" : "unknown" };
+    speed: tier === undefined ? previous.speed : tier === "priority" || tier === "fast" ? "fast" :
+      tier === "default" || tier === "normal" ? "normal" : tier === "ultrafast" ? "ultrafast" : "unknown" };
 }
 
 function tokens(value: unknown): Tokens | null {
   const row = object(value);
-  if (!Object.keys(row).length) return null;
+  if (row.input_tokens == null && row.output_tokens == null && row.total_tokens == null) return null;
   const result = emptyTokens();
   for (const key of TOKEN_FIELDS) {
     const n = row[key] ?? 0;
@@ -31,7 +32,7 @@ function tokens(value: unknown): Tokens | null {
     result[key] = n;
   }
   if (row.total_tokens === undefined) result.total_tokens = result.input_tokens + result.output_tokens;
-  return result;
+  return Number.isSafeInteger(result.total_tokens) ? result : null;
 }
 
 const sameTokens = (a: Tokens, b: Tokens) => TOKEN_FIELDS.every(key => a[key] === b[key]);
@@ -43,7 +44,7 @@ type Turn = { start?: number; end?: number; actualStart?: number; actualEnd?: nu
 type UsageOptions = { home?: string; roots?: string[]; signal?: AbortSignal; evidenceCacheDirectory?: string };
 
 function usageSource(options: UsageOptions) {
-  const home = resolve(options.home ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"));
+  const home = resolve(/* turbopackIgnore: true */ options.home ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"));
   const roots = [...new Set((options.roots ?? [process.env.CODEX_SESSIONS_DIRECTORY ?? join(home, "sessions"), process.env.CODEX_ARCHIVED_SESSIONS_DIRECTORY ?? join(home, "archived_sessions")]).map(root => resolve(root)))];
   return { home, roots };
 }
@@ -70,7 +71,8 @@ export async function generateUsageData(since: number, until: number, options: U
 
 /** Read-only unless an evidence cache directory is supplied. */
 export async function readUsageData(since: number, until: number, options: UsageOptions = {}): Promise<UsageData> {
-  if (!Number.isFinite(since) || !Number.isFinite(until) || since >= until) throw new Error("Choose a valid start and a later end.");
+  const error = usageRangeError(since, until);
+  if (error) throw new Error(error);
   options.signal?.throwIfAborted();
   const { home, roots } = usageSource(options);
   const names = new Map<string, string>();
@@ -81,28 +83,28 @@ export async function readUsageData(since: number, until: number, options: Usage
   const data: UsageData = { since, until, generatedAt: Date.now() / 1000, sessions: [], events: [], intervals: [], snapshots: [],
     coverage: { files: 0, scanned: 0, skippedRecords: 0, invalidUsage: 0, missingTime: 0, duplicateEvents: 0, rewrittenSessions: 0, undatedUsage: 0 } };
   const sessionMap = new Map<string, UsageData["sessions"][number]>();
-  const seenEvents = new Set<string>(), seenSnapshots = new Set<string>(), seenIntervals = new Set<string>();
-  const seenFiles = new Set<string>();
+  const seenSnapshots = new Set<string>(), seenIntervals = new Set<string>();
+  const seenFiles = new Map<string, string>();
   const compactions = new Map<string, CompactionRequest>();
   const accountedCompactions = new Set<string>();
   const initialSnapshots: { event: UsageEvent; total: Tokens; last: Tokens }[] = [];
   const counterSnapshots: { sessionId: string; source: string; t: number; total: Tokens }[] = [];
   const catalogs = await Promise.all(roots.map(async root => ({ root, sessions: (await new SessionRepository(root).catalog({ refresh: true, signal: options.signal })).sessions })));
   const selectedCatalogs = catalogs.map(({ root, sessions }) => ({ root, sessions: sessions.filter(file => {
-    const key = sessionFileKey(file.path);
-    if (seenFiles.has(key)) return false;
-    seenFiles.add(key);
-    return true;
+    // Archiving can flatten the directory tree and change compression.
+    const key = JSON.stringify([file.id, sessionFileKey(file.filename)]);
+    if (seenFiles.has(key) && seenFiles.get(key) !== root) return false;
+    seenFiles.set(key, root);
+    data.coverage.files++;
+    return file.estimatedStart || file.startedAt / 1000 < until;
   }) }));
   // Unused future/shadowed/other-root residents must not pin the evidence budget.
-  pruneUsageTelemetry(new Set(selectedCatalogs.flatMap(({ root, sessions }) => sessions.filter(file => file.startedAt / 1000 < until).map(file => join(root, file.path)))));
-  const sourcesBySession = Map.groupBy(catalogs.flatMap(catalog => catalog.sessions), session => session.id);
+  pruneUsageTelemetry(new Set(selectedCatalogs.flatMap(({ root, sessions }) => sessions.map(file => join(root, file.path)))));
+  const sourcesBySession = Map.groupBy(selectedCatalogs.flatMap(catalog => catalog.sessions), session => session.id);
   const repeatedSessions = new Set([...sourcesBySession].filter(([, files]) => files.length > 1).map(([id]) => id));
   for (const { root, sessions } of selectedCatalogs) {
     for (const file of sessions) {
       options.signal?.throwIfAborted();
-      data.coverage.files++;
-      if (file.startedAt / 1000 >= until) continue;
       data.coverage.scanned++;
       const source = join(root, file.path), turns = new Map<string, Turn>();
       const requests = new Map<string, CompactionRequest>(), compacted = new Set<string>();
@@ -207,27 +209,30 @@ export async function readUsageData(since: number, until: number, options: Usage
             snapshots.push({ ...current, t, sessionId: sid, usedPercent, resetsAt, limitId: string(limits.limit_id) || "unknown", windowMinutes: minutes, source, line, reliable: true });
           }
         }
-        const total = tokens(object(p.info).total_token_usage);
-        if (!total) return;
-        if (repeatedSessions.has(sid) && t < until && (!previous || !sameTokens(previous, total))) counterSnapshots.push({ sessionId: sid, source, t, total });
-        if (!previous && inheritedCounter && sameTokens(inheritedCounter, total)) { previous = total; return; }
-        if (!owned) { previous = total; return; } // Baseline inherited counters without counting them.
-        const initial = previous === null;
-        const delta = emptyTokens();
-        // A fork can start with parent lifetime counters without replaying its history.
-        const first = forked ? tokens(object(p.info).last_token_usage) : total;
-        if (!previous && !first) {
-          previous = total;
-          if (t >= since && t < until) data.coverage.undatedUsage++;
+        const counter = object(object(p.info).total_token_usage);
+        const total = tokens(counter);
+        if (!total) {
+          if (counter._present && t >= since && t < until) data.coverage.invalidUsage++;
           return;
         }
-        for (const key of TOKEN_FIELDS) delta[key] = !previous ? (first ?? total)[key] : total.total_tokens < previous.total_tokens ? total[key] : total[key] - previous[key];
-        previous = total;
-        if (delta.total_tokens === 0) return;
-        if (TOKEN_FIELDS.some(k => delta[k] < 0) || delta.total_tokens !== delta.input_tokens + delta.output_tokens || delta.cached_input_tokens > delta.input_tokens || delta.reasoning_output_tokens > delta.output_tokens) {
+        if (previous && sameTokens(previous, total)) return;
+        const initial = previous === null;
+        const inherited = !owned || initial && inheritedCounter && sameTokens(inheritedCounter, total);
+        // A fork's first lifetime counter can include unreported parent history.
+        const first = initial && forked ? tokens(object(p.info).last_token_usage) : total;
+        const delta = emptyTokens();
+        if (!inherited && first) {
+          for (const key of TOKEN_FIELDS) delta[key] = !previous || total.total_tokens < previous.total_tokens ? first[key] : total[key] - previous[key];
+        }
+        if (!validTokens(total) || TOKEN_FIELDS.some(k => delta[k] < 0) || !validTokens(delta)) {
           if (t >= since && t < until) data.coverage.invalidUsage++;
           return;
         }
+        // Only validated counters may establish a baseline here or in a resumed file.
+        if (repeatedSessions.has(sid) && t < until) counterSnapshots.push({ sessionId: sid, source, t, total });
+        previous = total;
+        if (!inherited && !first && t >= since && t < until) data.coverage.undatedUsage++;
+        if (!delta.total_tokens) return;
         const pending = requests.get(latestResponse);
         if (pending && (sameTokens(pending.event.usage, delta) || pending.threadUsage && sameTokens(pending.threadUsage, total))) pending.coveringCounter ??= { t, turn: turnId };
         const turn = getTurn();
@@ -299,10 +304,20 @@ export async function readUsageData(since: number, until: number, options: Usage
     if (request.rewritten) { data.coverage.undatedUsage++; continue; }
     data.events.push(event);
   }
+  // Counter events are still grouped by file. Keep the highest occurrence count
+  // across copies, including identical increments within one timestamp.
+  const occurrences = new Map<string, { source: string; count: number; kept: number }>();
   data.events = data.events.filter(event => {
-    const key = JSON.stringify([event.sessionId, event.t, event.turn, event.responseId ?? null, event.usage]);
-    if (seenEvents.has(key)) { data.coverage.duplicateEvents++; return false; }
-    seenEvents.add(key);
+    if (event.responseId || !repeatedSessions.has(event.sessionId)) return true;
+    const key = JSON.stringify([event.sessionId, event.t, event.turn, event.usage]);
+    let seen = occurrences.get(key);
+    if (!seen) {
+      seen = { source: event.source, count: 0, kept: 0 };
+      occurrences.set(key, seen);
+    }
+    if (seen.source !== event.source) { seen.source = event.source; seen.count = 0; }
+    if (++seen.count <= seen.kept) { data.coverage.duplicateEvents++; return false; }
+    seen.kept = seen.count;
     return true;
   });
   data.sessions = [...sessionMap.values()];

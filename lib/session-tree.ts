@@ -53,10 +53,31 @@ function newestFirst<T extends ThreadSession>(left: T, right: T) {
   return right.startedAt - left.startedAt || left.id.localeCompare(right.id);
 }
 
+function localDay(startedAt: number) {
+  const date = new Date(startedAt);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+// Use the reader's calendar for both the filter choices and the matching rows.
+export function sessionCalendar(sessions: { startedAt: number; size: number }[]) {
+  const days = new Set<string>();
+  const months = new Map<string, { month: string; sessions: number; bytes: number }>();
+  for (const session of sessions) {
+    const day = localDay(session.startedAt);
+    days.add(day);
+    const month = day.slice(0, 7);
+    const row = months.get(month) ?? { month, sessions: 0, bytes: 0 };
+    row.sessions++;
+    row.bytes += session.size;
+    months.set(month, row);
+  }
+  return { activeDays: days.size, months: [...months.values()].sort((a, b) => b.month.localeCompare(a.month)) };
+}
+
 export function matchingSessionPaths<T extends FilterableThreadSession>(sessions: T[], filters: SessionTreeFilters) {
   return new Set(sessions
     .filter((session) => !filters.project || session.project === filters.project)
-    .filter((session) => !filters.month || new Date(session.startedAt).toISOString().startsWith(filters.month))
+    .filter((session) => !filters.month || localDay(session.startedAt).slice(0, 7) === filters.month)
     .filter((session) => !filters.provenance || session.provenance === filters.provenance)
     .filter((session) => !filters.contentPaths || filters.contentPaths.has(session.path))
     .map((session) => session.path));

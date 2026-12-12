@@ -41,6 +41,20 @@ test("catalogs every Markdown file recursively and summarizes the corpus", () =>
   ]);
 });
 
+test("a second Codex memory store is discoverable without merging or changing the configured root", () => {
+  const home = memoryRoot(), v1 = join(home, "memories"), v2 = join(home, "memories_v2");
+  mkdirSync(v2);
+  writeFileSync(join(v2, "MEMORY.md"), "# Version two\n");
+  const catalog = new MemoryRepository(v1).catalog();
+  assert.equal(catalog.root, v1);
+  assert.equal(catalog.alternateRoot, v2);
+  assert.deepEqual(catalog.files, []);
+  mkdirSync(v1);
+  const alternate = new MemoryRepository(v2).catalog();
+  assert.equal(alternate.alternateRoot, v1);
+  assert.equal(alternate.files[0].title, "Version two");
+});
+
 test("reads a document and searches all Markdown with line-level matches", () => {
   const root = memoryRoot();
   mkdirSync(join(root, "notes"));
@@ -72,6 +86,19 @@ test("reads a document and searches all Markdown with line-level matches", () =>
     },
   ]);
   assert.deepEqual(repository.search("   "), []);
+});
+
+test("Memory search counts all occurrences and returns two distinct lines around their matches", () => {
+  const root = memoryRoot();
+  const first = "x".repeat(500) + "Alpha" + "y".repeat(500);
+  writeFileSync(join(root, "notes.md"), [first, "alpha ".repeat(1000), "ALPHA"].join("\r\n"));
+
+  const [result] = new MemoryRepository(root).search("alpha");
+  assert.equal(result.matchCount, 1002);
+  assert.deepEqual(result.matches.map(match => match.line), [1, 2]);
+  assert.ok(result.matches.every(match => match.excerpt.length <= 240));
+  assert.match(result.matches[0].excerpt, /x{100}Alphay{100}/);
+  assert.match(result.matches[1].excerpt, /alpha/);
 });
 
 test("keeps document paths relative to a logical root that resolves through a symlink", () => {

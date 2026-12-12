@@ -52,18 +52,12 @@ import { AppearanceControl } from "@/components/appearance-control";
 import { cn, formatBytes, formatDate, formatNumber } from "@/lib/utils";
 import { type Workspace, WORKSPACE_COOKIE_NAME } from "@/lib/workspace";
 import { csvText } from "@/lib/usage-report";
+import type { DatabaseAnalysis, DatabaseInfo, JsonValue } from "@/lib/database";
 
 const MemoryWorkspace = dynamic(() => import("@/components/memory-workspace").then(module => module.MemoryWorkspace), { loading: () => <LoadingState label="Opening Memory…" /> });
 const SessionWorkspace = dynamic(() => import("@/components/session-workspace").then(module => module.SessionWorkspace), { loading: () => <LoadingState label="Opening sessions…" /> });
 const UsageWorkspace = dynamic(() => import("@/components/usage-workspace").then(module => module.UsageWorkspace), { loading: () => <LoadingState label="Opening usage report…" /> });
 
-type JsonValue = string | number | boolean | null;
-type Column = { cid: number; name: string; type: string; notnull: number; dflt_value: JsonValue; pk: number };
-type ForeignKey = { id: number; seq: number; table: string; from: string; to: string; on_update: string; on_delete: string };
-type Table = { name: string; sql: string; columns: Column[]; foreignKeys: ForeignKey[]; indexes: string[]; rowEstimate: number | null; allocatedBytes: number | null };
-type DatabaseInfo = { id: string; name: string; filename: string; path: string; relativePath: string; group: string; size: number; modifiedAt: number; journalMode: string; tables: Table[] };
-type ChartPoint = { name: string; value: number };
-type Analysis = { metrics: { size: number; tables: number; rows: number; modifiedAt: number }; activity: ChartPoint[]; breakdown: ChartPoint[]; insight: string };
 type Row = Record<string, JsonValue>;
 type Tab = "overview" | "browser" | "query" | "schema";
 
@@ -169,17 +163,17 @@ function Sidebar({ databases, selectedId, onSelect, filter, setFilter, workspace
 }
 
 function Overview({ database, onBrowse, active }: { database: DatabaseInfo; active: boolean; onBrowse: (table: string) => void }) {
-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [analysis, setAnalysis] = useState<DatabaseAnalysis | null>(null);
   const [error, setError] = useState("");
   const [renderedAt] = useState(() => Date.now());
   useEffect(() => {
     const controller = new AbortController();
-    fetchJson<Analysis>(`/api/analysis?database=${encodeURIComponent(database.id)}`, { signal: controller.signal }).then(data => { if (!controller.signal.aborted) setAnalysis(data); }).catch(reason => { if (!controller.signal.aborted) setError(reason.message); });
+    fetchJson<DatabaseAnalysis>(`/api/analysis?database=${encodeURIComponent(database.id)}`, { signal: controller.signal }).then(data => { if (!controller.signal.aborted) setAnalysis(data); }).catch(reason => { if (!controller.signal.aborted) setError(reason.message); });
     return () => controller.abort();
   }, [database.id]);
   if (error) return <EmptyState title="Analysis unavailable" description={error} />;
   if (!analysis) return <LoadingState label="Calculating overview" />;
-  const largest = [...database.tables].sort((a, b) => (b.allocatedBytes ?? 0) - (a.allocatedBytes ?? 0))[0];
+  const largest = database.tables.filter(table => table.allocatedBytes !== null).sort((a, b) => (b.allocatedBytes ?? 0) - (a.allocatedBytes ?? 0))[0];
 
   return (
     <div className="space-y-5">
@@ -192,12 +186,16 @@ function Overview({ database, onBrowse, active }: { database: DatabaseInfo; acti
       <div className="grid gap-5 xl:grid-cols-[1.65fr_1fr]">
         <Card>
           <CardHeader className="flex-row items-start justify-between">
-            <div><CardTitle>Activity signal</CardTitle><CardDescription className="mt-1">Recorded activity in this store</CardDescription></div>
+            <div><CardTitle>{analysis.storageOnly ? "Table storage" : "Activity signal"}</CardTitle><CardDescription className="mt-1">{analysis.storageOnly ? "Allocated bytes per table" : "Recorded activity in this store"}</CardDescription></div>
             <Badge variant="secondary"><Activity className="size-3" />Snapshot</Badge>
           </CardHeader>
           <CardContent>
             <div className="h-72">
-              {active && <ResponsiveContainer width="100%" height="100%">
+              {!analysis.activity?.length ? (
+                <p className="grid h-full place-items-center text-sm text-muted-foreground" role={analysis.activity === null ? "alert" : undefined}>
+                  {analysis.activity === null ? "Could not read activity for this store." : analysis.storageOnly ? "Storage details unavailable." : "No recorded activity in this period."}
+                </p>
+              ) : active && <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={analysis.activity} margin={{ left: -16, right: 12, top: 12, bottom: 0 }}>
                   <defs><linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#6366f1" stopOpacity={0.28} /><stop offset="100%" stopColor="#6366f1" stopOpacity={0.015} /></linearGradient></defs>
                   <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
@@ -211,14 +209,18 @@ function Overview({ database, onBrowse, active }: { database: DatabaseInfo; acti
           </CardContent>
         </Card>
         <Card>
-          <CardHeader><CardTitle>Composition</CardTitle><CardDescription>Dominant record groups</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Composition</CardTitle><CardDescription>{analysis.storageOnly ? (database.rowCountsEstimated ? "Estimated rows by table" : "Rows by table") : "Dominant record groups"}</CardDescription></CardHeader>
           <CardContent>
-            <div className="grid grid-cols-[150px_1fr] items-center gap-2">
+            {!analysis.breakdown?.length ? (
+              <p className="grid h-40 place-items-center text-sm text-muted-foreground" role={analysis.breakdown === null ? "alert" : undefined}>
+                {analysis.breakdown === null ? "Could not read the breakdown for this store." : "No records to group."}
+              </p>
+            ) : <div className="grid grid-cols-[150px_1fr] items-center gap-2">
               <div className="h-40">
                 {active && <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={analysis.breakdown} dataKey="value" nameKey="name" innerRadius={43} outerRadius={66} paddingAngle={2} stroke="none">{analysis.breakdown.map((entry, index) => <Cell key={`${entry.name}-${index}`} fill={PIE_COLORS[index % PIE_COLORS.length]} />)}</Pie><Tooltip contentStyle={{ borderRadius: 10, borderColor: "var(--border)", background: "var(--chart-tooltip)", color: "var(--foreground)", fontSize: 12 }} /></PieChart></ResponsiveContainer>}
               </div>
               <div className="space-y-2">{analysis.breakdown.slice(0, 6).map((entry, index) => <div key={entry.name} className="flex items-center justify-between gap-3 text-xs"><span className="flex min-w-0 items-center gap-2"><i className="size-2 shrink-0 rounded-full" style={{ background: PIE_COLORS[index % PIE_COLORS.length] }} /><span className="truncate text-muted-foreground">{entry.name || "unknown"}</span></span><span className="font-semibold tabular-nums">{formatNumber(entry.value)}</span></div>)}</div>
-            </div>
+            </div>}
             <p className="mt-4 rounded-lg bg-muted/70 p-3 text-xs leading-5 text-muted-foreground">{analysis.insight}</p>
           </CardContent>
         </Card>
@@ -226,7 +228,7 @@ function Overview({ database, onBrowse, active }: { database: DatabaseInfo; acti
       <Card>
         <CardHeader className="flex-row items-center justify-between"><div><CardTitle>Table inventory</CardTitle><CardDescription className="mt-1">Schema shape, records, and allocated pages</CardDescription></div>{largest && <Badge variant="outline">Largest: {largest.name}</Badge>}</CardHeader>
         <CardContent className="px-0 pb-0">
-          <div className="overflow-x-auto"><table className="data-grid text-xs"><thead><tr className="text-muted-foreground"><th>Table</th><th>Columns</th><th>Indexes</th><th>Rows</th><th>Allocated</th><th className="w-[26%]">Share</th></tr></thead><tbody>{database.tables.map((table) => <tr key={table.name}><td><button onClick={() => onBrowse(table.name)} className="font-mono font-medium text-accent-foreground underline decoration-ring/40 underline-offset-4 hover:decoration-current">{table.name}</button></td><td>{table.columns.length}</td><td>{table.indexes.length}</td><td className="tabular-nums">{formatNumber(table.rowEstimate)}</td><td>{table.allocatedBytes == null ? "—" : formatBytes(table.allocatedBytes)}</td><td><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-indigo-500" style={{ width: `${Math.max(2, ((table.allocatedBytes ?? 0) / Math.max(1, database.size)) * 100)}%` }} /></div></td></tr>)}</tbody></table></div>
+          <div className="overflow-x-auto"><table className="data-grid text-xs"><thead><tr className="text-muted-foreground"><th>Table</th><th>Columns</th><th>Indexes</th><th>{database.rowCountsEstimated ? "Estimated rows" : "Rows"}</th><th>Allocated</th><th className="w-[26%]">Share</th></tr></thead><tbody>{database.tables.map((table) => <tr key={table.name}><td><button onClick={() => onBrowse(table.name)} className="font-mono font-medium text-accent-foreground underline decoration-ring/40 underline-offset-4 hover:decoration-current">{table.name}</button></td><td>{table.columns.length}</td><td>{table.indexes.length}</td><td className="tabular-nums">{formatNumber(table.rowEstimate)}</td><td>{table.allocatedBytes == null ? "—" : formatBytes(table.allocatedBytes)}</td><td><div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-indigo-500" style={{ width: `${Math.max(2, ((table.allocatedBytes ?? 0) / Math.max(1, database.size)) * 100)}%` }} /></div></td></tr>)}</tbody></table></div>
         </CardContent>
       </Card>
     </div>
@@ -247,8 +249,13 @@ function prettyValue(value: JsonValue) {
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 
-function TableBrowser({ database, initialTable }: { database: DatabaseInfo; initialTable?: string }) {
-  const [tableName, setTableName] = useState(initialTable ?? database.tables.find(table => !table.name.startsWith("_"))?.name ?? database.tables[0]?.name ?? "");
+type TablePage = { rows: Row[]; total: number | null; hasMore: boolean };
+
+function TableBrowser({ database, selectedTable, onSelect }: { database: DatabaseInfo; selectedTable?: string; onSelect: (name: string) => void }) {
+  const table = database.tables.find(table => table.name === selectedTable)
+    ?? database.tables.find(table => !table.name.startsWith("_"))
+    ?? database.tables[0];
+  const tableName = table?.name ?? "";
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [sort, setSort] = useState("");
@@ -256,8 +263,7 @@ function TableBrowser({ database, initialTable }: { database: DatabaseInfo; init
   const [selectedRow, setSelectedRow] = useState<Row | null>(null);
   const rowTrigger = useRef<HTMLButtonElement | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [result, setResult] = useState<{ url: string; rows: Row[]; total: number | null; error?: string } | null>(null);
-  const table = database.tables.find(table => table.name === tableName);
+  const [result, setResult] = useState<(TablePage & { url: string; error?: string }) | null>(null);
   const columns = table?.columns ?? [];
   const sortedColumn = sort || columns.find(column => column.pk)?.name || columns[0]?.name || "";
   const pageSize = 50;
@@ -271,9 +277,9 @@ function TableBrowser({ database, initialTable }: { database: DatabaseInfo; init
     if (!tableName) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      fetchJson<{ rows: Row[]; total: number | null }>(url, { signal: controller.signal })
+      fetchJson<TablePage>(url, { signal: controller.signal })
         .then(data => { if (!controller.signal.aborted) setResult({ url, ...data }); })
-        .catch(reason => { if (!controller.signal.aborted) setResult({ url, rows: [], total: null, error: reason.message }); });
+        .catch(reason => { if (!controller.signal.aborted) setResult({ url, rows: [], total: null, hasMore: false, error: reason.message }); });
     }, search ? 250 : 0);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [url, search, tableName]);
@@ -289,8 +295,8 @@ function TableBrowser({ database, initialTable }: { database: DatabaseInfo; init
     <div className="space-y-4">
       <Card><CardContent className="flex flex-col gap-3 p-4 xl:flex-row xl:items-center">
         <label className="flex min-w-0 flex-1 items-center gap-3 text-xs font-medium">Table
-          <select aria-label="Choose table" value={tableName} onChange={event => { setTableName(event.target.value); setPage(1); setSort(""); setSearch(""); }} className="h-9 min-w-0 flex-1 rounded-lg border bg-background px-3 font-mono text-xs">
-            {database.tables.map(table => <option key={table.name} value={table.name}>{table.name} ({formatNumber(table.rowEstimate)} rows)</option>)}
+          <select aria-label="Choose table" value={tableName} onChange={event => onSelect(event.target.value)} className="h-9 min-w-0 flex-1 rounded-lg border bg-background px-3 font-mono text-xs">
+            {database.tables.map(table => <option key={table.name} value={table.name}>{table.name} ({formatNumber(table.rowEstimate)} {database.rowCountsEstimated ? "estimated rows" : "rows"})</option>)}
           </select>
         </label>
         <div className="relative w-full xl:w-72"><Search className="absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search table rows" value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} className="pl-9 pr-9" placeholder="Search every column…" />{search && <button aria-label="Clear table search" onClick={() => { setSearch(""); setPage(1); }} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground"><X className="size-3.5" /></button>}</div>
@@ -300,7 +306,7 @@ function TableBrowser({ database, initialTable }: { database: DatabaseInfo; init
         {error ? <div role="alert"><EmptyState title="Could not read table" description={error} /></div> : loading ? <LoadingState /> : rows.length === 0 ? <EmptyState title={search ? "No matching rows" : "This table is empty"} description={search ? "Try a broader term or clear the search." : "There are no records to display."} /> : (
           <div className="scrollbar-thin max-h-[590px] overflow-auto" role="region" aria-label={`${tableName} records`} tabIndex={0}><table className="data-grid text-xs"><thead><tr><th><span className="sr-only">Details</span></th>{columns.map(column => <th key={column.name} aria-sort={sortedColumn === column.name ? direction === "asc" ? "ascending" : "descending" : "none"}><button onClick={() => changeSort(column.name)} className="flex items-center gap-1.5 whitespace-nowrap font-medium text-muted-foreground hover:text-foreground">{column.name}{column.pk > 0 && <span className="rounded bg-amber-100 px-1 text-[8px] font-bold text-amber-700 dark:bg-amber-950 dark:text-amber-200">PK</span>}{sortedColumn === column.name && (direction === "asc" ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />)}</button></th>)}</tr></thead><tbody>{rows.map((row, rowIndex) => <tr key={rowIndex} onClick={event => { rowTrigger.current = event.currentTarget.querySelector("button"); setSelectedRow(row); }} className="cursor-pointer"><td><button aria-label={`Open row ${(page - 1) * pageSize + rowIndex + 1} details`} onClick={() => setSelectedRow(row)} className="rounded p-1 text-accent-foreground hover:bg-accent"><ChevronRight className="size-4" /></button></td>{columns.map(column => <td key={column.name} className={cn("max-w-[360px] overflow-hidden text-ellipsis whitespace-nowrap", /id|path|json|body|summary|message|sql/i.test(column.name) && "font-mono text-[11px]")}>{displayCell(row[column.name], column.name)}</td>)}</tr>)}</tbody></table></div>
         )}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 text-xs text-muted-foreground"><span role="status" aria-label="Table rows">{loading ? "Loading rows…" : error ? "Rows unavailable" : rows.length === 0 ? "0 rows" : `${((page - 1) * pageSize + 1).toLocaleString()}–${((page - 1) * pageSize + rows.length).toLocaleString()}${total == null ? " rows" : ` of ${formatNumber(total)}`}`}</span><div className="flex items-center gap-2"><Button variant="outline" size="icon" aria-label="Previous table page" disabled={loading || page === 1} onClick={() => setPage(value => value - 1)}><ChevronLeft className="size-4" /></Button><span className="min-w-16 text-center">Page {page}{pages ? ` / ${pages}` : ""}</span><Button variant="outline" size="icon" aria-label="Next table page" disabled={loading || rows.length < pageSize || (pages != null && page >= pages)} onClick={() => setPage(value => value + 1)}><ChevronRight className="size-4" /></Button></div></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 text-xs text-muted-foreground"><span role="status" aria-label="Table rows">{loading ? "Loading rows…" : error ? "Rows unavailable" : rows.length === 0 ? "0 rows" : `${((page - 1) * pageSize + 1).toLocaleString()}–${((page - 1) * pageSize + rows.length).toLocaleString()}${total == null ? " rows" : ` of ${formatNumber(total)}`}`}</span><div className="flex items-center gap-2"><Button variant="outline" size="icon" aria-label="Previous table page" disabled={loading || page === 1} onClick={() => setPage(value => value - 1)}><ChevronLeft className="size-4" /></Button><span className="min-w-16 text-center">Page {page}{pages ? ` / ${pages}` : ""}</span><Button variant="outline" size="icon" aria-label="Next table page" disabled={loading || !result.hasMore} onClick={() => setPage(value => value + 1)}><ChevronRight className="size-4" /></Button></div></div>
       </Card>
       <Dialog open={selectedRow !== null} onOpenChange={open => !open && setSelectedRow(null)}><DialogContent onCloseAutoFocus={event => { event.preventDefault(); rowTrigger.current?.focus(); }}><DialogHeader><DialogTitle>Row details</DialogTitle><DialogDescription>{tableName} · all values from the selected record</DialogDescription></DialogHeader>{selectedRow && <div className="space-y-3">{Object.entries(selectedRow).map(([key, value]) => <div key={key} className="grid gap-1 rounded-lg border bg-muted/20 p-3 sm:grid-cols-[150px_1fr]"><span className="break-all font-mono text-xs font-semibold text-muted-foreground">{key}</span><pre className="min-w-0 whitespace-pre-wrap break-all font-mono text-xs leading-5">{prettyValue(value)}</pre></div>)}</div>}</DialogContent></Dialog>
     </div>
@@ -370,7 +376,7 @@ function SchemaView({ database }: { database: DatabaseInfo }) {
   const edges = database.tables.flatMap((table) => table.foreignKeys.map((fk) => ({ from: table.name, column: fk.from, to: fk.table, target: fk.to })));
   return (
     <div className="grid gap-5 xl:grid-cols-[1fr_320px]">
-      <div className="space-y-4">{database.tables.map((table) => <Card key={table.name} className="overflow-hidden"><details open={database.tables.length <= 5}><summary className="flex cursor-pointer list-none items-center justify-between p-4 hover:bg-muted/30"><span className="flex items-center gap-3"><span className={cn("grid size-9 place-items-center rounded-lg", databaseAccent(database.name))}><Table2 className="size-4" /></span><span><span className="block font-mono text-sm font-semibold">{table.name}</span><span className="text-xs text-muted-foreground">{table.columns.length} columns · {table.indexes.length} indexes · {formatNumber(table.rowEstimate)} rows</span></span></span><ChevronRight className="size-4 text-muted-foreground" /></summary><div className="border-t"><div className="overflow-x-auto"><table className="data-grid text-xs"><thead><tr><th>Column</th><th>Type</th><th>Constraints</th><th>Default</th></tr></thead><tbody>{table.columns.map((column) => <tr key={column.name}><td className="font-mono font-medium">{column.name}</td><td><Badge variant="secondary">{column.type || "ANY"}</Badge></td><td><div className="flex gap-1">{column.pk > 0 && <Badge variant="warning">primary key</Badge>}{column.notnull > 0 && <Badge variant="outline">not null</Badge>}{table.foreignKeys.some((fk) => fk.from === column.name) && <Badge variant="success">foreign key</Badge>}</div></td><td className="font-mono text-muted-foreground">{column.dflt_value ?? "—"}</td></tr>)}</tbody></table></div>{table.sql && <pre className="overflow-x-auto border-t bg-[var(--code-background)] p-4 font-mono text-[11px] leading-5 text-[var(--code-foreground)]">{table.sql}</pre>}</div></details></Card>)}</div>
+      <div className="space-y-4">{database.tables.map((table) => <Card key={table.name} className="overflow-hidden"><details open={database.tables.length <= 5}><summary className="flex cursor-pointer list-none items-center justify-between p-4 hover:bg-muted/30"><span className="flex items-center gap-3"><span className={cn("grid size-9 place-items-center rounded-lg", databaseAccent(database.name))}><Table2 className="size-4" /></span><span><span className="block font-mono text-sm font-semibold">{table.name}</span><span className="text-xs text-muted-foreground">{table.columns.length} columns · {table.indexes.length} indexes · {formatNumber(table.rowEstimate)} {database.rowCountsEstimated ? "estimated rows" : "rows"}</span></span></span><ChevronRight className="size-4 text-muted-foreground" /></summary><div className="border-t"><div className="overflow-x-auto"><table className="data-grid text-xs"><thead><tr><th>Column</th><th>Type</th><th>Constraints</th><th>Default</th></tr></thead><tbody>{table.columns.map((column) => <tr key={column.name}><td className="font-mono font-medium">{column.name}</td><td><Badge variant="secondary">{column.type || "ANY"}</Badge></td><td><div className="flex gap-1">{column.pk > 0 && <Badge variant="warning">primary key</Badge>}{column.notnull > 0 && <Badge variant="outline">not null</Badge>}{table.foreignKeys.some((fk) => fk.from === column.name) && <Badge variant="success">foreign key</Badge>}</div></td><td className="font-mono text-muted-foreground">{column.dflt_value ?? "—"}</td></tr>)}</tbody></table></div>{table.sql && <pre className="overflow-x-auto border-t bg-[var(--code-background)] p-4 font-mono text-[11px] leading-5 text-[var(--code-foreground)]">{table.sql}</pre>}</div></details></Card>)}</div>
       <div className="space-y-5">
         <Card><CardHeader><CardTitle className="flex items-center gap-2"><CircleDot className="size-4 text-indigo-500" />Relationships</CardTitle><CardDescription>Declared foreign-key edges</CardDescription></CardHeader><CardContent>{edges.length ? <div className="space-y-3">{edges.map((edge, index) => <div key={`${edge.from}-${edge.column}-${index}`} className="rounded-lg border bg-muted/20 p-3 font-mono text-[11px]"><p className="font-semibold text-accent-foreground">{edge.from}.{edge.column}</p><p className="my-1 text-muted-foreground">↓ references</p><p className="font-semibold">{edge.to}.{edge.target}</p></div>)}</div> : <p className="text-sm leading-6 text-muted-foreground">No explicit foreign keys are declared. Relationships may still exist by naming convention.</p>}</CardContent></Card>
         <Card><CardHeader><CardTitle>Database details</CardTitle></CardHeader><CardContent className="space-y-3 text-xs"><div><p className="text-muted-foreground">Absolute path</p><p className="mt-1 break-all font-mono leading-5">{database.path}</p></div><div className="grid grid-cols-2 gap-3"><div><p className="text-muted-foreground">Journal</p><p className="mt-1 font-semibold uppercase">{database.journalMode}</p></div><div><p className="text-muted-foreground">Modified</p><p className="mt-1 font-semibold">{formatDate(database.modifiedAt)}</p></div></div></CardContent></Card>
@@ -461,7 +467,7 @@ export function CodexExplorer({ initialWorkspace }: { initialWorkspace: Workspac
           {mobileMenu && <div id="mobile-workspaces"><nav aria-label="Workspaces" className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">{WORKSPACES.map(item => <Button key={item.id} aria-label={item.id === "search" ? "Search" : item.label} aria-current={workspace === item.id ? "page" : undefined} variant={workspace === item.id ? "default" : "outline"} className="justify-start" onClick={() => selectWorkspace(item.id)}><item.icon className="size-4" />{item.short}</Button>)}</nav><div className="mt-3 border-t pt-3"><AppearanceControl /></div></div>}
         </div>
         <div className="mx-auto max-w-[1680px] px-4 py-6 sm:px-6 lg:p-7">
-          {mountedWorkspaces.includes("search") && <div hidden={workspace !== "search"}><UnifiedSearch active={workspace === "search"} databases={databases} catalogError={error} onOpenMemory={path => { setMemoryTarget({ path, key: Date.now() }); selectWorkspace("memory"); }} onOpenSession={(path, query) => { setSessionTarget({ path, query, key: Date.now() }); selectWorkspace("sessions"); }} onOpenDatabase={id => { setSelectedId(id); selectTab("schema"); selectWorkspace("databases"); }} /></div>}
+          {mountedWorkspaces.includes("search") && <div hidden={workspace !== "search"}><UnifiedSearch active={workspace === "search"} databases={databases} catalogError={error} onOpenMemory={path => { setMemoryTarget({ path, key: Date.now() }); selectWorkspace("memory"); }} onOpenSession={(path, query) => { setSessionTarget({ path, query, key: Date.now() }); selectWorkspace("sessions"); }} onOpenDatabase={id => { setSelectedId(id); setTableTarget(undefined); selectTab("schema"); selectWorkspace("databases"); }} /></div>}
           {mountedWorkspaces.includes("memory") && <div hidden={workspace !== "memory"}><MemoryWorkspace key={memoryTarget?.key} active={workspace === "memory"} initialPath={memoryTarget?.path} onDirtyChange={setMemoryDirty} /></div>}
           {mountedWorkspaces.includes("sessions") && <div hidden={workspace !== "sessions"}><SessionWorkspace key={sessionTarget?.key} active={workspace === "sessions"} initialPath={sessionTarget?.path} initialQuery={sessionTarget?.query} /></div>}
           {mountedWorkspaces.includes("usage") && <div hidden={workspace !== "usage"}><UsageWorkspace active={workspace === "usage"} /></div>}
@@ -470,7 +476,7 @@ export function CodexExplorer({ initialWorkspace }: { initialWorkspace: Workspac
             <label className="mb-4 block text-xs font-medium lg:hidden">Database<select aria-label="Choose database" value={selectedId} onChange={event => { setSelectedId(event.target.value); setTableTarget(undefined); }} className="mt-1 h-10 w-full rounded-lg border bg-card px-3 text-sm">{databases.map(item => <option key={item.id} value={item.id}>{item.group} / {item.name}</option>)}</select></label>
             <div className="mb-6 space-y-4"><div className="flex flex-col items-start justify-between gap-3 sm:flex-row"><div className="min-w-0"><div className="mb-2 flex flex-wrap items-center gap-2"><Badge variant="secondary">{database.group}</Badge><span className="text-xs text-muted-foreground">Updated {formatDate(database.modifiedAt)}</span></div><h1 className="text-2xl font-semibold tracking-[-0.035em] sm:text-3xl">{database.name}</h1><p className="mt-1 max-w-2xl text-sm text-muted-foreground">Explore records, inspect schema, and analyze this local Codex store without changing it.</p></div><Button variant="outline" size="sm" className="shrink-0" onClick={loadCatalog} disabled={loading} aria-label="Refresh database catalog"><RefreshCw className={cn("size-3.5", loading && "animate-spin")} />Refresh</Button></div><div className="flex w-fit max-w-full flex-wrap gap-1 rounded-xl border bg-card p-1 shadow-sm">{tabs.map((item) => <button key={item.id} aria-pressed={tab === item.id} onClick={() => selectTab(item.id)} className={cn("flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition", tab === item.id ? "bg-accent text-accent-foreground shadow-sm" : "text-muted-foreground hover:bg-muted hover:text-foreground")}><item.icon className="size-3.5" />{item.label}</button>)}</div></div>
             {mountedTabs.includes("overview") && <div hidden={tab !== "overview"}><Overview key={`${database.id}-${refreshKey}`} active={workspace === "databases" && tab === "overview"} database={database} onBrowse={table => { setTableTarget(table); selectTab("browser"); }} /></div>}
-            {mountedTabs.includes("browser") && <div hidden={tab !== "browser"}><TableBrowser key={`${database.id}-${tableTarget}-${refreshKey}`} database={database} initialTable={tableTarget} /></div>}
+            {mountedTabs.includes("browser") && <div hidden={tab !== "browser"}><TableBrowser key={`${database.id}-${tableTarget}-${refreshKey}`} database={database} selectedTable={tableTarget} onSelect={setTableTarget} /></div>}
             {mountedTabs.includes("query") && <div hidden={tab !== "query"}><QueryLab key={database.id} database={database} /></div>}
             {mountedTabs.includes("schema") && <div hidden={tab !== "schema"}><SchemaView database={database} /></div>}
             </>}

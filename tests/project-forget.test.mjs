@@ -94,6 +94,37 @@ test("missing or conflicting relevant provenance blocks the API preview", async 
   assert.match(plan.reason, /referenced source rollout_summaries\/app.md is missing/);
 });
 
+test("a database-only collection cannot be erased by selecting the root or a common parent", async () => {
+  const source = fixture();
+  for (const entry of readdirSync(source.root)) rmSync(join(source.root, entry), { recursive: true });
+  writeFileSync(join(source.home, "sessions/other.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "other", cwd: "/elsewhere" } }));
+  const before = projectBytes(source.home);
+  for (const directory of ["/", "/work"]) {
+    const plan = await preview(source, directory);
+    assert.equal(plan.actionable, false);
+    assert.match(plan.reason, /root|complete corpus/i);
+    assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: directory })).status, 400);
+  }
+  assert.equal((await preview(source)).actionable, true);
+  assert.deepEqual(projectBytes(source.home), before);
+});
+
+test("a cascade into an unreviewed table rolls back the database and Markdown", async () => {
+  const source = fixture();
+  const db = new DatabaseSync(join(source.home, "memories_1.sqlite"));
+  try {
+    db.exec("CREATE TABLE annotations (id TEXT REFERENCES stage1_outputs(thread_id) ON DELETE CASCADE, note TEXT); INSERT INTO annotations VALUES ('app', 'unreviewed')");
+    const plan = await preview(source);
+    const before = projectBytes(source.root).map(([path, content]) => [path, content]);
+    const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /outside the targeted/i);
+    assert.equal(db.prepare("SELECT note FROM annotations").get().note, "unreviewed");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM stage1_outputs").get().n, 3);
+    assert.deepEqual(projectBytes(source.root).map(([path, content]) => [path, content]), before);
+  } finally { db.close(); }
+});
+
 test("unknown database thread provenance and multiple active stores block instead of guessing", async () => {
   const source = fixture();
   const db = new DatabaseSync(join(source.home, "memories_1.sqlite"));

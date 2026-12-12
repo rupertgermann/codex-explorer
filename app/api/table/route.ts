@@ -9,8 +9,8 @@ export function GET(request: NextRequest) {
     const id = request.nextUrl.searchParams.get("database") ?? "";
     const tableName = request.nextUrl.searchParams.get("table") ?? "";
     const search = request.nextUrl.searchParams.get("search")?.trim() ?? "";
-    const page = Math.max(1, Number(request.nextUrl.searchParams.get("page")) || 1);
-    const pageSize = Math.min(100, Math.max(10, Number(request.nextUrl.searchParams.get("pageSize")) || 50));
+    const page = Math.max(1, Math.floor(Number(request.nextUrl.searchParams.get("page")) || 1));
+    const pageSize = Math.min(100, Math.max(10, Math.floor(Number(request.nextUrl.searchParams.get("pageSize")) || 50)));
     const direction = request.nextUrl.searchParams.get("direction") === "asc" ? "ASC" : "DESC";
 
     const path = resolveDatabase(id);
@@ -23,23 +23,26 @@ export function GET(request: NextRequest) {
     if (!sort) throw new Error("This table has no readable columns.");
 
     const searchable = table.columns.filter((column) => !/BLOB/i.test(column.type));
-    const where = search && searchable.length
-      ? `WHERE ${searchable.map((column) => `CAST(${quoteIdentifier(column.name)} AS TEXT) LIKE ?`).join(" OR ")}`
+    const where = search
+      ? `WHERE ${searchable.map((column) => `CAST(${quoteIdentifier(column.name)} AS TEXT) LIKE ? ESCAPE '!'`).join(" OR ") || "0"}`
       : "";
-    const parameters = search && searchable.length ? searchable.map(() => `%${search}%`) : [];
+    const pattern = `%${search.replace(/[!%_]/g, "!$&")}%`;
+    const parameters = search ? searchable.map(() => pattern) : [];
     const sql = `SELECT * FROM ${quoteIdentifier(table.name)} ${where} ORDER BY ${quoteIdentifier(sort)} ${direction} LIMIT ? OFFSET ?`;
 
     const db = openReadonly(path);
     try {
       const statement = db.prepare(sql);
       statement.setReadBigInts(true);
-      const rows = jsonRows(statement.all(...parameters, pageSize, (page - 1) * pageSize));
-      let total = table.rowEstimate;
-      if (search) {
+      const records = statement.all(...parameters, pageSize + 1, (page - 1) * pageSize);
+      const hasMore = records.length > pageSize;
+      const rows = jsonRows(records.slice(0, pageSize));
+      let total = database.rowCountsEstimated ? null : table.rowEstimate;
+      if (search && !database.rowCountsEstimated) {
         const count = db.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(table.name)} ${where}`).get(...parameters) as { count: number | bigint };
         total = Number(count.count);
       }
-      return NextResponse.json({ rows, columns: table.columns, total, page, pageSize, sort, direction: direction.toLowerCase() });
+      return NextResponse.json({ rows, columns: table.columns, total, hasMore, page, pageSize, sort, direction: direction.toLowerCase() });
     } finally {
       db.close();
     }

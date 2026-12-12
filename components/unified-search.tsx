@@ -20,30 +20,16 @@ import { Input } from "@/components/ui/input";
 import { searchDatabaseCatalog, type SearchableDatabase } from "@/lib/global-search";
 import { formatBytes, formatDate, formatNumber } from "@/lib/utils";
 
-type MemorySearchResult = {
-  path: string;
-  title: string;
-  matches: { line: number; excerpt: string }[];
-  matchCount: number;
-};
+import type { MemorySearchResult } from "@/lib/memory";
+import type { SessionSearchResult } from "@/lib/sessions";
 
-type SessionSearchResult = {
-  id: string;
-  path: string;
-  startedAt: number;
-  size: number;
-  project: string;
-  provenance: "user" | "codex" | "automation" | "unknown";
-  matches: { line: number; kind: "user" | "assistant" | "tool" | "metadata" | "raw"; excerpt: string }[];
-};
-
-type SearchResponse<T> = { results: T[]; error?: string };
+type SearchResponse<T> = { results: T[]; unreadable?: string[]; error?: string };
 
 async function searchRequest<T>(url: string, signal: AbortSignal) {
   const response = await fetch(url, { cache: "no-store", signal });
   const data = await response.json() as SearchResponse<T>;
   if (!response.ok) throw new Error(data.error ?? "Search failed.");
-  return data.results;
+  return data;
 }
 
 function HighlightedText({ text, query }: { text: string; query: string }) {
@@ -109,8 +95,10 @@ export function UnifiedSearch({
     const encoded = encodeURIComponent(needle);
     async function source<T>(name: string, url: string, accept: (results: T[]) => void) {
       try {
-        const results = await searchRequest<T>(url, controller.signal);
-        if (!controller.signal.aborted) accept(results);
+        const { results, unreadable } = await searchRequest<T>(url, controller.signal);
+        if (controller.signal.aborted) return;
+        accept(results);
+        if (unreadable?.length) setErrors(current => [...current, `${name}: skipped ${unreadable.length} unreadable files.`]);
       } catch (reason) {
         if (!controller.signal.aborted) setErrors(current => [...current, `${name}: ${reason instanceof Error ? reason.message : "Search failed."}`]);
       } finally {

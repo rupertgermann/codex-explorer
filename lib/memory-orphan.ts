@@ -61,10 +61,11 @@ export function isAggregateMemoryFile(root: string, path: string) {
 
 function positiveMemories(content: string): OrphanPositiveMemory[] {
   const lines = content.split(/\r?\n/);
+  const listItem = /^ {0,3}(?:[-+*]|\d{1,9}[.)])\s+\S/;
   return lines.flatMap((line, index) => {
-    if (!/^-\s+\S/.test(line)) return [];
+    if (!listItem.test(line)) return [];
     let end = index + 1;
-    while (end < lines.length && !/^(?:-\s+\S|#{1,6}\s+\S)/.test(lines[end])) end += 1;
+    while (end < lines.length && !listItem.test(lines[end]) && !/^#{1,6}\s+\S/.test(lines[end])) end += 1;
     const section = lines.slice(index, end).join("\n");
     if (/^-\s+action:\s*delete\b/i.test(section) && section.includes(DELETE_MARKER)) return [];
     return [{ line: index + 1, endLine: end, content: section }];
@@ -91,15 +92,17 @@ function resolvesToCandidate(target: string, sourcePath: string, candidatePath: 
 
 export function referencesCandidate(line: string, sourcePath: string, candidatePath: string) {
   if (line.includes(candidatePath)) return true;
-  const destinations = [
-    ...line.matchAll(/!?\[[^\]]*\]\(\s*<?([^\s)>]+\.md(?:[?#][^\s)>]*)?)>?/gi),
-    ...line.matchAll(/^\s*\[[^\]]+\]:\s*<?([^\s>]+\.md(?:[?#][^\s>]*)?)>?/gi),
-  ];
-  return destinations.some((match) => resolvesToCandidate(match[1], sourcePath, candidatePath));
+  // Markdown permits spaces in destinations enclosed in angle brackets.
+  for (const match of line.matchAll(/(?:\]\(|^\s*\[[^\]]+\]:)\s*(?:<([^>]+)>|(\S+?)(?=\)|\s|$))/g)) {
+    if (resolvesToCandidate(match[1] ?? match[2], sourcePath, candidatePath)) return true;
+  }
+  return false;
 }
 
 async function linkedSessions(root: string, location: OrphanSessionLink["location"], ids: Set<string>, source: string) {
-  return (await new SessionRepository(root).catalog({ refresh: true })).sessions.flatMap((session): OrphanSessionLink[] => {
+  const { sessions } = await new SessionRepository(root).catalog({ refresh: true });
+  const unresolved = sessions.find(session => session.incompleteMetadata);
+  const links = sessions.flatMap((session): OrphanSessionLink[] => {
     const linked = ids.has(session.id) || source.includes(sessionFileKey(session.path)) || source.includes(sessionFileKey(session.filename));
     return linked ? [{
       id: session.id,
@@ -110,6 +113,7 @@ async function linkedSessions(root: string, location: OrphanSessionLink["locatio
       location,
     }] : [];
   });
+  return { links, unresolved };
 }
 
 export class MemoryOrphanService {
@@ -133,19 +137,20 @@ export class MemoryOrphanService {
     const repository = new MemoryRepository(this.root);
     const candidate = repository.read(path);
     if (isAggregateMemoryFile(this.root, candidate.path)) throw new Error(`${candidate.path} is an aggregate Memory file and cannot be deleted.`);
-    const incomingReferences = repository.catalog().files
-      .filter((file) => file.path !== candidate.path)
-      .flatMap((file) => repository.read(file.path).content.split(/\r?\n/).flatMap((line, index) =>
-        referencesCandidate(line, file.path, candidate.path) ? [{ path: file.path, line: index + 1, excerpt: line.trim() }] : [],
+    const incomingReferences = repository.paths()
+      .filter((path) => path !== candidate.path)
+      .flatMap((path) => repository.read(path).content.split(/\r?\n/).flatMap((line, index) =>
+        referencesCandidate(line, path, candidate.path) ? [{ path, line: index + 1, excerpt: line.trim() }] : [],
       ));
     const provenanceSource = [candidate.content, ...incomingReferences.map(({ excerpt }) => excerpt)].join("\n");
     const ids = linkedIds(provenanceSource);
-    const sessionLinks = [
-      ...await linkedSessions(this.options.activeSessionsRoot, "active", ids, provenanceSource),
-      ...await linkedSessions(this.options.archivedSessionsRoot, "archived", ids, provenanceSource),
-    ];
+    const active = await linkedSessions(this.options.activeSessionsRoot, "active", ids, provenanceSource);
+    const archived = await linkedSessions(this.options.archivedSessionsRoot, "archived", ids, provenanceSource);
+    const sessionLinks = [...active.links, ...archived.links];
+    const unresolved = active.unresolved ?? archived.unresolved;
     const entries = positiveMemories(candidate.content);
     const blockers = [
+      unresolved ? "Session metadata could not be verified for " + unresolved.path + "." : "",
       incomingReferences.length ? `${incomingReferences.length} incoming Memory reference${incomingReferences.length === 1 ? " remains" : "s remain"}.` : "",
       sessionLinks.length ? `${sessionLinks.length} active or archived session link${sessionLinks.length === 1 ? " remains" : "s remain"}; session JSONL files are read-only.` : "",
       entries.length ? `${entries.length} positive Memory entr${entries.length === 1 ? "y remains" : "ies remain"}; use the regular Forget workflow first.` : "",
