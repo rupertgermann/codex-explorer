@@ -13,6 +13,9 @@ export type UsageData = {
   coverage: { files: number; scanned: number; skippedRecords: number; invalidUsage: number; missingTime: number; duplicateEvents: number; rewrittenSessions: number; undatedUsage: number };
 };
 export type UsageFilter = { model?: string; effort?: string; speed?: string; sessionId?: string };
+export type UsageProgress =
+  | { phase: "indexing" | "saving"; completed: number }
+  | { phase: "scanning"; completed: number; total: number; fileBytes: number };
 
 // Reports allocate one bucket for every hour, including hours without activity.
 export function usageRangeError(since: number, until: number) {

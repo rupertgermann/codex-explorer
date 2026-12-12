@@ -6,6 +6,16 @@ export function sessionFileRevision(path: string) {
   return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":");
 }
 
+// macOS can renumber the same volume across boots. Only tolerate this for
+// the same path and inode with matching size and high-resolution timestamps.
+export function matchesDiskRevision(saved: unknown, current: string, platform = process.platform) {
+  if (saved === current) return true;
+  if (platform !== "darwin" || typeof saved !== "string" || !/^\d+:[1-9]\d*:\d+:-?\d+:-?\d+$/.test(saved)) return false;
+  const [, , , mtime, ctime] = saved.split(":");
+  if (mtime.endsWith("000000") && ctime.endsWith("000000")) return false;
+  return saved.slice(saved.indexOf(":")) === current.slice(current.indexOf(":"));
+}
+
 /** Bounded process-local cache; scan resistance protects reused entries from one-pass admissions. */
 export class SessionFileCache<T> {
   private entries = new Map<string, { revision: string; value: T; bytes: number }>();

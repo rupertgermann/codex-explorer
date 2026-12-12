@@ -72,15 +72,32 @@ test("usage API restores the last successful report without scanning and replace
     assert.deepEqual(await (await GET()).json(), saved);
     rmSync(join(home, "session_index.jsonl"), { recursive: true });
 
-    const updated = await POST(request(undefined, since, until + 3600));
+    const scan = request(undefined, since, until + 3600);
+    scan.headers.set("Accept", "application/x-ndjson");
+    const updated = await POST(scan);
     assert.equal(updated.status, 200);
-    const latest = await updated.json();
+    assert.match(updated.headers.get("content-type"), /application\/x-ndjson/);
+    const updates = (await updated.text()).trim().split("\n").map(line => JSON.parse(line));
+    const latest = updates.pop();
+    const phases = updates.map(update => update.phase);
+    assert.deepEqual(phases.filter((phase, i) => phase !== phases[i - 1]), ["indexing", "scanning", "saving"]);
+    assert.equal(updates.at(-2).total, 1);
+    assert.equal(updates.at(-1).completed, 1);
     assert.equal(buildUsageReport(latest).summary.total_tokens, 210);
     assert.equal(latest.until, until + 3600);
     assert.deepEqual(await (await GET()).json(), latest);
     assert.equal(readCachedUsageData({ home: join(directory, "other-home") }), null);
     assert.equal(readCachedUsageData({ roots: [join(directory, "other-sessions")] }), null);
 
+    const cancelled = await POST(scan);
+    const reader = cancelled.body.getReader();
+    const firstUpdate = await reader.read();
+    assert.equal(JSON.parse(new TextDecoder().decode(firstUpdate.value)).phase, "indexing");
+    await reader.cancel();
+    mkdirSync(join(home, "session_index.jsonl"));
+    const failed = await POST(scan);
+    const failure = JSON.parse((await failed.text()).trim().split("\n").at(-1));
+    assert.match(failure.error, /EISDIR/);
     await assert.rejects(generateUsageData(since, until, { roots: [], signal: AbortSignal.abort() }), { name: "AbortError" });
     assert.deepEqual(await (await GET()).json(), latest);
   } finally {

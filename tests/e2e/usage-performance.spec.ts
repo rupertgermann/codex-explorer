@@ -62,7 +62,11 @@ test("restores, filters and regenerates a 150,000-event session without losing t
       sessionId: "large", turn: "turn", source: "fixture", line: i + 1, usage })),
     intervals: [], snapshots: [], coverage,
   };
-  await page.route("**/api/usage**", route => route.fulfill({ json: data }));
+  await page.route("**/api/usage**", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: data });
+    const progress = { phase: "scanning", completed: 0, total: 1, fileBytes: 4194304 };
+    return route.fulfill({ contentType: "application/x-ndjson", body: `${JSON.stringify(progress)}\n${JSON.stringify(data)}\n` });
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "Usage report", exact: true }).click();
   await expect(page.getByTestId("usage-total")).toHaveText("150,000", { timeout: 30000 });

@@ -61,7 +61,7 @@ type ResidentEvidence = { evidence: Evidence; bytes: number; directory?: string 
 const evidenceCache = new SessionFileCache<ResidentEvidence>(EVIDENCE_BUDGET, "scan-resistant");
 export const pruneUsageTelemetry = (paths: Set<string>) => evidenceCache.retain(paths);
 
-export async function scanUsageTelemetry(path: string, visit: (record: JsonRecord, line: number) => void, signal?: AbortSignal, cacheDirectory?: string) {
+export async function scanUsageTelemetry(path: string, visit: (record: JsonRecord, line: number) => void, signal?: AbortSignal, cacheDirectory?: string, onProgress?: (bytes: number) => void) {
   signal?.throwIfAborted();
   const revision = sessionFileRevision(path);
   let cached = evidenceCache.get(path, revision);
@@ -104,7 +104,7 @@ export async function scanUsageTelemetry(path: string, visit: (record: JsonRecor
       records.push({ record, line });
     }
     if (bytes > evidenceCache.budget) { retain = false; records = []; }
-  }, { signal, maxRecordBytes: 32 * 1024 * 1024 });
+  }, { signal, maxRecordBytes: 32 * 1024 * 1024, onProgress });
   signal?.throwIfAborted();
   if (retain && sessionFileRevision(path) === revision) {
     const evidence = { records, skippedLines: scan.skippedLines };

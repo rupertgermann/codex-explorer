@@ -8,10 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { UsageChart, localInput } from "@/components/usage-chart";
-import { analyzeQuota, buildUsageReport, csvText, dimensionKey, dimensionLabel, matchesUsage, perHour, quotaKey, sessionUsageBuckets, usageBuckets, usageRangeError, type UsageData, type UsageFilter } from "@/lib/usage-report";
-import { formatDate, formatNumber } from "@/lib/utils";
+import { analyzeQuota, buildUsageReport, csvText, dimensionKey, dimensionLabel, matchesUsage, perHour, quotaKey, sessionUsageBuckets, usageBuckets, usageRangeError, type UsageData, type UsageFilter, type UsageProgress } from "@/lib/usage-report";
+import { formatBytes, formatDate, formatNumber } from "@/lib/utils";
 
-const number = (n: number | null) => n === null ? "—" : n.toLocaleString("en-GB", { maximumFractionDigits: 2 });
+const formatter = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2 });
+const number = (n: number | null) => n === null ? "—" : formatter.format(n);
 const fieldClass = "mt-1 block h-9 max-w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground";
 const windowBatch = 240;
 type Report = ReturnType<typeof buildUsageReport>;
@@ -20,25 +21,56 @@ function ModelTable({ rows }: { rows: Report["models"] }) {
   return <div className="overflow-x-auto" role="region" aria-label="Model, effort and speed totals" tabIndex={0}><table className="data-grid text-xs"><thead><tr>{["Model / effort / speed", "Sessions", "Tokens", "Cached input", "Output", "Reasoning", "Active hours", "Tokens / active h", "Uncached + output / h", "Requests / h", "Tokens / request", "Reasoning / request"].map(h => <th key={h} className="whitespace-nowrap">{h}</th>)}</tr></thead><tbody>{rows.map(m => <tr key={m.key}><td className="whitespace-nowrap font-medium">{dimensionLabel(m)}</td><td>{m.sessions}</td><td>{number(m.total_tokens)}</td><td>{number(m.cached_input_tokens)}</td><td>{number(m.output_tokens)}</td><td>{number(m.reasoning_output_tokens)}</td><td>{m.partial && "≈ "}{number(m.activeSeconds / 3600)}</td><td>{m.partial && "≈ "}{number(perHour(m.total_tokens, m.activeSeconds))}</td><td>{number(perHour(m.total_tokens - m.cached_input_tokens, m.activeSeconds))}</td><td>{number(perHour(m.requests, m.activeSeconds))}</td><td>{number(m.total_tokens / m.requests)}</td><td>{number(m.reasoning_output_tokens / m.requests)}</td></tr>)}</tbody></table></div>;
 }
 
-export function UsageWorkspace({ active = true }: { active?: boolean }) {
+async function readReport(response: Response, onProgress: (progress: UsageProgress) => void): Promise<UsageData> {
+  if (!response.ok || !response.headers.get("content-type")?.startsWith("application/x-ndjson")) {
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error ?? "Usage scan failed.");
+    return body;
+  }
+  if (!response.body) throw new Error("Missing usage report stream.");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  // The final line can be hundreds of MB. Split only incoming chunks and join once.
+  const parts: string[] = [];
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("The scan ended before the report arrived.");
+    const lines = value.split("\n");
+    for (let i = 0; i < lines.length - 1; i++) {
+      parts.push(lines[i]);
+      const message: UsageProgress | UsageData | { error: string } = JSON.parse(parts.join(""));
+      parts.length = 0;
+      if ("error" in message) throw new Error(message.error);
+      if (!("phase" in message)) return message;
+      onProgress(message);
+    }
+    parts.push(lines.at(-1)!);
+  }
+}
+
+function scanStatus(progress: UsageProgress) {
+  if (progress.phase === "scanning") {
+    const bytes = progress.fileBytes ? ` · ${formatBytes(progress.fileBytes)} read in current file` : "";
+    return `${number(progress.completed)} of ${number(progress.total)} files processed${bytes}`;
+  }
+  return progress.phase === "indexing" ? `Indexing sessions… ${number(progress.completed)} files checked`
+    : `Saving report… ${number(progress.completed)} files processed`;
+}
+
+// Keep progress updates local so the previous report stays interactive during a scan.
+function UsageHeader({ data, onReport }: { data: UsageData | null; onReport: (body: UsageData) => void }) {
   const [since, setSince] = useState(() => { const date = new Date(); date.setDate(date.getDate() - 7); date.setHours(0, 0, 0, 0); return localInput(date.getTime() / 1000); });
   const [until, setUntil] = useState(() => localInput(Math.ceil(Date.now() / 60000) * 60));
-  const [data, setData] = useState<UsageData | null>(null), [loading, setLoading] = useState(false), [error, setError] = useState("");
+  const [progress, setProgress] = useState<UsageProgress | null>(null);
+  const loading = progress !== null;
+  const [error, setError] = useState("");
   const [restoring, setRestoring] = useState(true);
-  const [filter, setFilter] = useState<UsageFilter>({}), [query, setQuery] = useState("");
-  const [bucket, setBucket] = useState("codex/10080"), [minimumMinutes, setMinimumMinutes] = useState(10);
-  const [sessionId, setSessionId] = useState(""), [hours, setHours] = useState(6), [hideZeros, setHideZeros] = useState(false);
-  const [windowLimit, setWindowLimit] = useState(windowBatch);
-  const [exportKind, setExportKind] = useState("sessions");
   const request = useRef<AbortController | null>(null);
   const showReport = useCallback((body: UsageData) => {
     const error = usageRangeError(body.since, body.until);
     if (error) throw new Error(error);
-    setData(body); setSessionId(""); setFilter({}); setWindowLimit(windowBatch);
+    onReport(body);
     setSince(localInput(body.since)); setUntil(localInput(body.until));
-    const available = new Set(body.snapshots.map(quotaKey));
-    setBucket(available.has("codex/10080") ? "codex/10080" : available.values().next().value ?? "codex/10080");
-  }, []);
+  }, [onReport]);
   useEffect(() => {
     const controller = new AbortController(); request.current = controller;
     async function restore() {
@@ -53,6 +85,54 @@ export function UsageWorkspace({ active = true }: { active?: boolean }) {
     void restore();
     return () => request.current?.abort();
   }, [showReport]);
+  async function load(form: FormData) {
+    const start = Date.parse(String(form.get("since"))), end = Date.parse(String(form.get("until")));
+    const error = usageRangeError(start / 1000, end / 1000);
+    if (error) { setError(error); return; }
+    request.current?.abort(); const controller = new AbortController(); request.current = controller;
+    setProgress({ phase: "indexing", completed: 0 }); setError("");
+    try {
+      const params = new URLSearchParams({ since: new Date(start).toISOString(), until: new Date(end).toISOString() });
+      const response = await fetch(`/api/usage?${params}`, {
+        method: "POST", headers: { Accept: "application/x-ndjson" }, cache: "no-store", signal: controller.signal,
+      });
+      const body = await readReport(response, update => { if (!controller.signal.aborted) setProgress(update); });
+      if (!controller.signal.aborted) showReport(body);
+    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not load usage."); }
+    finally { if (request.current === controller) setProgress(null); }
+  }
+
+  return <>
+    <header>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div><Badge variant="secondary">Read-only telemetry</Badge><h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">Usage report</h1></div>
+        <form className="flex w-full max-w-full flex-wrap items-end gap-2 xl:w-auto" onSubmit={e => { e.preventDefault(); void load(new FormData(e.currentTarget)); }}>
+      <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report from<Input type="datetime-local" aria-label="Report from" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="since" value={since} onChange={e => setSince(e.target.value)} required /></label>
+      <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report to<Input type="datetime-local" aria-label="Report to" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="until" value={until} onChange={e => setUntil(e.target.value)} required /></label>
+      <Button type="submit" className="w-full sm:w-auto" disabled={loading || restoring}>{loading || restoring ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}{restoring ? "Loading saved report…" : loading ? "Reading telemetry…" : data ? "Regenerate report" : "Generate report"}</Button>
+      {loading && <Button variant="outline" type="button" onClick={() => { request.current?.abort(); setProgress(null); }}>Cancel</Button>}
+        </form>
+      </div>
+      <div className="mt-2 flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs leading-5 text-muted-foreground"><p>Tokens, active time and measured account quota across local and archived sessions.</p><p>Local time · exclusive end{data ? ` · Saved ${formatDate(data.generatedAt)}` : " · Saved on this device"}</p></div>
+      {progress && <p role="status" className="mt-2 text-sm tabular-nums text-muted-foreground">{scanStatus(progress)}</p>}
+    </header>
+    {error && <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{error}</p>}
+    {!data && !loading && !restoring && !error && <div className="rounded-xl border border-dashed p-12 text-center text-sm text-muted-foreground">No saved report yet. Choose a period and generate the report. All recorded models, efforts and speeds are included by default.</div>}
+  </>;
+}
+
+export function UsageWorkspace({ active = true }: { active?: boolean }) {
+  const [data, setData] = useState<UsageData | null>(null);
+  const [filter, setFilter] = useState<UsageFilter>({}), [query, setQuery] = useState("");
+  const [bucket, setBucket] = useState("codex/10080"), [minimumMinutes, setMinimumMinutes] = useState(10);
+  const [sessionId, setSessionId] = useState(""), [hours, setHours] = useState(6), [hideZeros, setHideZeros] = useState(false);
+  const [windowLimit, setWindowLimit] = useState(windowBatch);
+  const [exportKind, setExportKind] = useState("sessions");
+  const onReport = useCallback((body: UsageData) => {
+    setData(body); setSessionId(""); setFilter({}); setWindowLimit(windowBatch);
+    const available = new Set(body.snapshots.map(quotaKey));
+    setBucket(available.has("codex/10080") ? "codex/10080" : available.values().next().value ?? "codex/10080");
+  }, []);
   const report = useMemo(() => data ? buildUsageReport(data, filter) : null, [data, filter]);
   const quota = useMemo(() => data ? analyzeQuota(data, bucket, minimumMinutes) : null, [data, bucket, minimumMinutes]);
   const options = useMemo(() => data ? {
@@ -68,22 +148,6 @@ export function UsageWorkspace({ active = true }: { active?: boolean }) {
       .map(b => ({ ...b, start: Math.max(b.start, selected.start), end: Math.min(b.end, selected.end) }));
   }, [data, report, selected, hours]);
   const visibleWindows = hideZeros ? windows.filter(b => b.total_tokens) : windows;
-
-  async function load(form: FormData) {
-    const start = Date.parse(String(form.get("since"))), end = Date.parse(String(form.get("until")));
-    const error = usageRangeError(start / 1000, end / 1000);
-    if (error) { setError(error); return; }
-    request.current?.abort(); const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError("");
-    try {
-      const params = new URLSearchParams({ since: new Date(start).toISOString(), until: new Date(end).toISOString() });
-      const response = await fetch(`/api/usage?${params}`, { method: "POST", cache: "no-store", signal: controller.signal });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error ?? "Usage scan failed.");
-      if (!controller.signal.aborted) showReport(body);
-    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not load usage."); }
-    finally { if (request.current === controller) setLoading(false); }
-  }
 
   function download() {
     if (!data || !report || !quota) return;
@@ -109,20 +173,7 @@ export function UsageWorkspace({ active = true }: { active?: boolean }) {
 
   const sessionRows = report?.sessions.filter(s => `${s.title} ${s.id} ${s.project}`.toLowerCase().includes(query.toLowerCase())) ?? [];
   return <div className="space-y-3">
-    <header>
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div><Badge variant="secondary">Read-only telemetry</Badge><h1 className="mt-1 text-2xl font-semibold tracking-tight sm:text-3xl">Usage report</h1></div>
-        <form className="flex w-full max-w-full flex-wrap items-end gap-2 xl:w-auto" onSubmit={e => { e.preventDefault(); void load(new FormData(e.currentTarget)); }}>
-      <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report from<Input type="datetime-local" aria-label="Report from" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="since" value={since} onChange={e => setSince(e.target.value)} required /></label>
-      <label className="w-full min-w-0 text-xs font-medium text-muted-foreground sm:w-auto sm:flex-1 xl:flex-none">Report to<Input type="datetime-local" aria-label="Report to" className="mt-1 w-full max-w-full" disabled={loading || restoring} name="until" value={until} onChange={e => setUntil(e.target.value)} required /></label>
-      <Button type="submit" className="w-full sm:w-auto" disabled={loading || restoring}>{loading || restoring ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}{restoring ? "Loading saved report…" : loading ? "Reading telemetry…" : data ? "Regenerate report" : "Generate report"}</Button>
-      {loading && <Button variant="outline" type="button" onClick={() => { request.current?.abort(); setLoading(false); }}>Cancel</Button>}
-        </form>
-      </div>
-      <div className="mt-2 flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs leading-5 text-muted-foreground"><p>Tokens, active time and measured account quota across local and archived sessions.</p><p>Local time · exclusive end{data ? ` · Saved ${formatDate(data.generatedAt)}` : " · Saved on this device"}</p></div>
-    </header>
-    {error && <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{error}</p>}
-    {!data && !loading && !restoring && !error && <div className="rounded-xl border border-dashed p-12 text-center text-sm text-muted-foreground">No saved report yet. Choose a period and generate the report. All recorded models, efforts and speeds are included by default.</div>}
+    <UsageHeader data={data} onReport={onReport} />
     {data && report && quota && options && <>
       <div className="grid grid-cols-2 gap-3 rounded-xl border bg-card p-3 sm:grid-cols-4 sm:px-4">{(["model", "effort", "speed"] as const).map(key => <label key={key} className="min-w-0 text-xs font-medium capitalize">{key}<select aria-label={key[0].toUpperCase() + key.slice(1)} value={filter[key] ?? ""} className={`${fieldClass} w-full`} onChange={e => { setFilter({ ...filter, [key]: e.target.value }); setSessionId(""); }}><option value="">All {key === "speed" ? "speeds" : `${key}s`}</option>{options[key].map(value => <option key={value} value={value}>{value}</option>)}</select></label>)}
         <label className="min-w-0 text-xs font-medium">Quota bucket<select aria-label="Quota bucket" value={bucket} className={`${fieldClass} w-full`} onChange={e => setBucket(e.target.value)}>{options.quotas.length ? options.quotas.map(value => <option key={value} value={value}>{value.replace("/10080", " · weekly").replace("/300", " · 5 hours")}</option>) : <option value={bucket}>No quota readings</option>}</select></label>

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { atomicMemoryWrite } from "./memory.ts";
 import { SessionRepository, sessionFileKey } from "./sessions.ts";
 import { pruneUsageTelemetry, scanUsageTelemetry } from "./usage-telemetry.ts";
-import { TOKEN_FIELDS, dimensionKey, emptyTokens, usageRangeError, type ActivityInterval, type Dimensions, type Tokens, type UsageData, type UsageEvent } from "./usage-report.ts";
+import { TOKEN_FIELDS, dimensionKey, emptyTokens, usageRangeError, type ActivityInterval, type Dimensions, type Tokens, type UsageData, type UsageEvent, type UsageProgress } from "./usage-report.ts";
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const string = (value: unknown) => typeof value === "string" ? value : "";
@@ -49,7 +49,7 @@ function coversRequest(request: CompactionRequest, delta: Tokens, total: Tokens)
 
 type Turn = { start?: number; end?: number; actualStart?: number; actualEnd?: number; last: number; firstEvent?: number; contexts: (Dimensions & { t: number })[] };
 
-type UsageOptions = { home?: string; roots?: string[]; signal?: AbortSignal; evidenceCacheDirectory?: string };
+type UsageOptions = { home?: string; roots?: string[]; signal?: AbortSignal; evidenceCacheDirectory?: string; onProgress?: (progress: UsageProgress) => void };
 
 function usageSource(options: UsageOptions) {
   const home = resolve(/* turbopackIgnore: true */ options.home ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"));
@@ -59,7 +59,7 @@ function usageSource(options: UsageOptions) {
 
 function usageCachePath(options: UsageOptions) {
   const key = createHash("sha256").update(JSON.stringify({ ...usageSource(options), format: 3 })).digest("hex");
-  return join(process.cwd(), ".cache", "usage-reports", `${key}.json`);
+  return join(/* turbopackIgnore: true */ process.cwd(), ".cache", "usage-reports", `${key}.json`);
 }
 
 /** The last successful scan persists across module visits and app restarts. */
@@ -70,7 +70,8 @@ export function readCachedUsageData(options: UsageOptions = {}): UsageData | nul
 
 export async function generateUsageData(since: number, until: number, options: UsageOptions = {}): Promise<UsageData> {
   const data = await readUsageData(since, until, { ...options,
-    evidenceCacheDirectory: options.evidenceCacheDirectory ?? join(process.cwd(), ".cache", "usage-evidence") });
+    evidenceCacheDirectory: options.evidenceCacheDirectory ?? join(/* turbopackIgnore: true */ process.cwd(), ".cache", "usage-evidence") });
+  options.onProgress?.({ phase: "saving", completed: data.coverage.scanned });
   options.signal?.throwIfAborted();
   data.generatedAt = Date.now() / 1000;
   atomicMemoryWrite(usageCachePath(options), JSON.stringify(data));
@@ -98,7 +99,13 @@ export async function readUsageData(since: number, until: number, options: Usage
   const initialCoverage = new Map<UsageEvent, { responseId: string; request: CompactionRequest }>();
   const initialSnapshots: { event: UsageEvent; total: Tokens; last: Tokens | null }[] = [];
   const counterSnapshots: { sessionId: string; source: string; t: number; total: Tokens }[] = [];
-  const catalogs = await Promise.all(roots.map(async root => ({ root, sessions: (await new SessionRepository(root).catalog({ refresh: true, signal: options.signal })).sessions })));
+  let indexed = 0;
+  const onBatch = (count: number) => {
+    indexed += count;
+    options.onProgress?.({ phase: "indexing", completed: indexed });
+  };
+  onBatch(0);
+  const catalogs = await Promise.all(roots.map(async root => ({ root, sessions: (await new SessionRepository(root).catalog({ refresh: true, signal: options.signal, onBatch })).sessions })));
   const selectedCatalogs = catalogs.map(({ root, sessions }) => ({ root, sessions: sessions.filter(file => {
     // Archiving can flatten the directory tree and change compression.
     const key = JSON.stringify([file.id, sessionFileKey(file.filename)]);
@@ -111,10 +118,12 @@ export async function readUsageData(since: number, until: number, options: Usage
   pruneUsageTelemetry(new Set(selectedCatalogs.flatMap(({ root, sessions }) => sessions.map(file => join(root, file.path)))));
   const sourcesBySession = Map.groupBy(selectedCatalogs.flatMap(catalog => catalog.sessions), session => session.id);
   const repeatedSessions = new Set([...sourcesBySession].filter(([, files]) => files.length > 1).map(([id]) => id));
+  const total = selectedCatalogs.reduce((sum, catalog) => sum + catalog.sessions.length, 0);
+  const progress = (fileBytes = 0) => options.onProgress?.({ phase: "scanning", completed: data.coverage.scanned, total, fileBytes });
+  progress();
   for (const { root, sessions } of selectedCatalogs) {
     for (const file of sessions) {
       options.signal?.throwIfAborted();
-      data.coverage.scanned++;
       const source = join(root, file.path), turns = new Map<string, Turn>();
       const requests = new Map<string, CompactionRequest>(), compacted = new Set<string>();
       let latestResponse = "";
@@ -259,7 +268,9 @@ export async function readUsageData(since: number, until: number, options: Usage
             initialSnapshots.push({ event, total, last: tokens(object(p.info).last_token_usage) });
           }
         }
-      }, options.signal, options.evidenceCacheDirectory);
+      }, options.signal, options.evidenceCacheDirectory, progress);
+      data.coverage.scanned++;
+      progress();
       data.coverage.skippedRecords += scan.skippedLines;
       if (rewritten) data.coverage.rewrittenSessions++;
       for (const responseId of compacted) {

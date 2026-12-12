@@ -3,7 +3,7 @@ import { closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, unlink
 import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { deserialize, serialize } from "node:v8";
-import { sessionFileRevision } from "./session-file-cache.ts";
+import { matchesDiskRevision, sessionFileRevision } from "./session-file-cache.ts";
 import type { JsonRecord } from "./sessions.ts";
 
 export type Evidence = { records: { record: JsonRecord; line: number }[]; skippedLines: number };
@@ -29,7 +29,7 @@ export function readUsageEvidence(directory: string, source: string, revision: s
     const payload = contents.subarray(32);
     if (!digest(payload).equals(contents.subarray(0, 32))) return;
     const entry = deserialize(payload);
-    if (entry?.version !== TELEMETRY_FORMAT_VERSION || entry.source !== resolve(source) || entry.revision !== revision
+    if (entry?.version !== TELEMETRY_FORMAT_VERSION || entry.source !== resolve(source) || !matchesDiskRevision(entry.revision, revision)
       || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0 || entry.bytes > EVIDENCE_BUDGET
       || !Number.isSafeInteger(entry.evidence?.skippedLines) || entry.evidence.skippedLines < 0
       || !Array.isArray(entry.evidence.records)) return;
