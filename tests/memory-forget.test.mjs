@@ -21,7 +21,6 @@ function fixture({ ambiguous = false, adHoc = true } = {}) {
   writeFileSync(join(root, "MEMORY.md"), [
     "# Memory\n",
     "## Task group\n",
-    "rollout_summary_files:\n- rollout_summaries/one.md (thread_id: thread-one)\n",
     "- Keep changes simple and never add speculative features. [Task 1] [ad-hoc note]\n",
     ...(ambiguous ? ["- Keep changes simple and never add speculative features. [Task 2] [ad-hoc note]\n"] : []),
     "- Preserve unrelated facts. [Task 1]\n",
@@ -146,6 +145,52 @@ test("individual Forget keeps the rollout and raw evidence of a surviving group"
   await service.apply(plan);
   assert.deepEqual([readFileSync(rollout), readFileSync(raw)], originals);
   assert.ok(readFileSync(join(root, "MEMORY.md"), "utf8").includes(reference));
+});
+
+test("a retained raw thread keeps the referenced rollout even when they refer to each other", async () => {
+  const { root } = fixture({ adHoc: false });
+  const service = new MemoryForgetService(root);
+  writeFileSync(join(root, "MEMORY.md"), "# Task Group: First\n## Task 1: Work\n- rollout_summaries/one.md (thread_id=thread-one)\n"
+    + "- Keep changes simple and never add speculative features. [Task 1]\n# Task Group: Second\n- thread_id=thread-one\n");
+  const rollout = join(root, "rollout_summaries/one.md"), raw = join(root, "raw_memories.md");
+  writeFileSync(rollout, "thread_id: thread-one\n- Independent evidence.\n");
+  writeFileSync(raw, "## Thread `thread-one`\n- See rollout_summaries/one.md for independent details.\n");
+  const originals = [readFileSync(rollout), readFileSync(raw)];
+  const plan = service.preview(selection(root));
+  assert.deepEqual(plan.sections.map(section => section.kind), ["summary", "durable"]);
+  await service.apply(plan);
+  assert.deepEqual([readFileSync(rollout), readFileSync(raw)], originals);
+});
+
+for (const kind of ["rollout", "raw"]) test(`a surviving reference blocks removal of an individual bullet from shared ${kind} evidence`, async () => {
+  const { root } = fixture({ adHoc: false });
+  const service = new MemoryForgetService(root);
+  const reference = kind === "rollout" ? "rollout_summaries/one.md" : "thread_id=thread-one";
+  writeFileSync(join(root, "MEMORY.md"), "# Task Group: First\n- Keep changes simple and never add speculative features.\n"
+    + "# Task Group: Second\n- " + reference + "\n");
+  writeFileSync(join(root, "raw_memories.md"), "## Thread `thread-one`\n- Keep changes simple and never add speculative features.\n- Unrelated details.\n");
+  const before = bytes(root);
+  const plan = service.preview(selection(root));
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /shared source/);
+  assert.ok(!plan.sections.some(section => section.kind === kind));
+  await assert.rejects(service.apply(plan), /not confirmed/);
+  assert.deepEqual(bytes(root), before);
+});
+
+test("a parent field and a prefix of the rollout ID never confer ownership of a raw thread", async () => {
+  const { root } = fixture({ adHoc: false });
+  const service = new MemoryForgetService(root);
+  writeFileSync(join(root, "MEMORY.md"), "# Task Group: First\n## Task 1: Work\n- rollout_summaries/one.md (parent_thread_id: parent)\n"
+    + "- Keep changes simple and never add speculative features. [Task 1]\n");
+  writeFileSync(join(root, "rollout_summaries/one.md"), "thread_id: app_other\n- Selected evidence.\n");
+  const raw = join(root, "raw_memories.md");
+  const unrelated = "## Thread `app`\n- Unrelated.\n## Thread `parent`\n- Parent only.\n";
+  writeFileSync(raw, unrelated + "## Thread `app_other`\n- Selected details.\n");
+  const plan = service.preview(selection(root));
+  assert.deepEqual(plan.sections.filter(s => s.kind === "raw").map(s => s.content), ["## Thread `app_other`\n- Selected details.\n"]);
+  await service.apply(plan);
+  assert.equal(readFileSync(raw, "utf8"), unrelated);
 });
 
 test("a surviving rollout filename protects its raw thread", async () => {

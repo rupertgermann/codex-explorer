@@ -374,6 +374,19 @@ test("Project Forget retains rollout, raw-thread and ad-hoc sources referenced b
   assert.deepEqual(readFileSync(join(source.home, "sessions/shared.jsonl")), session);
 });
 
+test("Project Forget compares the complete rollout ID to session metadata", async () => {
+  const source = fixture();
+  const path = "rollout_summaries/neighbor-extra.md";
+  const body = "thread_id: app_other\n\n- Evidence for the neighboring directory.\n";
+  writeFileSync(join(source.home, "sessions/other.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "app_other", cwd: "/work/application" } }));
+  writeFileSync(join(source.root, path), body);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.ok(!plan.sections.some(section => section.path === path));
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 200);
+  assert.equal(readFileSync(join(source.root, path), "utf8"), body);
+});
+
 test("a Task Group spanning selected and neighboring directories blocks Project Forget", async () => {
   const source = fixture(), path = join(source.root, "MEMORY.md");
   writeFileSync(path, readFileSync(path, "utf8").replace("cwd=/work/app;", "cwd=/work/app; cwd=/work/application;"));

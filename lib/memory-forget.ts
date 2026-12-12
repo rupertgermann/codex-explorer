@@ -133,8 +133,15 @@ function taskAt(content: string, offset: number, headingLevel: 2 | 3) {
   return matches.findLast((match) => (match.index ?? 0) <= offset)?.[1] ?? null;
 }
 
-function* threadReferences(content: string) {
-  for (const match of content.matchAll(/thread_id\s*[:=]\s*([a-z0-9_-]+)/gi)) yield match[1];
+function rolloutThreadId(content: string) {
+  return content.match(/^thread_id:[ \t]*([a-z0-9_-]+)[ \t]*$/im)?.[1];
+}
+
+function* threadReferences(content: string, includeParents = false) {
+  // A parent reference can protect surviving evidence, but never establishes ownership.
+  for (const match of content.matchAll(/\b(parent_)?thread_id[ \t]*[:=][ \t]*([a-z0-9_-]+)(?=[\s,;)\]}`]|$)/gi)) {
+    if (!match[1] || includeParents) yield match[2];
+  }
   for (const match of content.matchAll(/rollout-[^\s)]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/gi)) yield match[1];
 }
 
@@ -466,7 +473,7 @@ export class MemoryForgetService {
     }
     for (const document of documents.filter(({ path }) => kindFor(path) === "rollout")) {
       const { path, content } = document;
-      const threadId = content.match(/^thread_id:\s*([a-z0-9-]+)/im)?.[1];
+      const threadId = rolloutThreadId(content);
       if (threadId && selectedPaths.has(path)) selectedThreads.add(threadId);
       if (threadId && outsidePaths.has(path)) outsideThreads.add(threadId);
       const scope = threadId ? sessionScope(threadId) : "unknown";
@@ -777,7 +784,7 @@ export class MemoryForgetService {
     for (const path of provenance.rolloutPaths) {
       const content = files.get(path);
       if (content === undefined) continue;
-      const threadId = content.match(/^thread_id:\s*([a-z0-9-]+)/im)?.[1]
+      const threadId = rolloutThreadId(content)
         ?? content.match(/rollout-[^\s]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/i)?.[1];
       if (threadId) provenance.threadIds.add(threadId);
       linked.push(rangeSection(path, "rollout", content, 0, content.length, "related", ["rollout reference"]));
@@ -821,32 +828,33 @@ export class MemoryForgetService {
   // Follow references from the text that will survive, including Markdown outside the generated files.
   private protectSharedEvidence(files: Map<string, string>, sections: ForgetSection[], targets: Set<string>) {
     if (!sections.some(section => section.kind === "rollout" || section.kind === "raw")) return { sections, reason: null };
-    const remaining = new Map(files);
-    const wholeRollouts = new Set<string>();
-    for (const [path, ranges] of Map.groupBy(sections, section => section.path)) {
-      const text = withoutRanges(files.get(path) ?? "", ranges);
-      remaining.set(path, text);
-      if (ranges[0].kind === "rollout" && !text.trim()) wholeRollouts.add(path);
+    const byPath = Map.groupBy(sections, section => section.path);
+    const rollouts = new Map([...byPath].filter(([, ranges]) => ranges[0].kind === "rollout"));
+    const headers = [...(files.get("raw_memories.md") ?? "").matchAll(/^## Thread `([^`]+)`/gm)];
+    const raw = Map.groupBy(byPath.get("raw_memories.md") ?? [], section =>
+      headers.findLast(header => header.index <= section.startOffset)?.[1]);
+    const pending: [string, string][] = [];
+    for (const [path, content] of files) {
+      const ranges = byPath.get(path);
+      pending.push([path, ranges ? withoutRanges(content, ranges) : content]);
     }
-
     const retained = new Set<ForgetSection>();
-    const threads = new Set<string>();
-    for (const [source, text] of remaining) {
+    // Each restored range can rescue further sources. Visit it once, even in a cycle.
+    const retain = (section: ForgetSection) => {
+      if (retained.has(section)) return;
+      retained.add(section);
+      pending.push([section.path, section.content]);
+    };
+    for (const [source, text] of pending) {
       if (!text) continue;
-      for (const id of threadReferences(text)) threads.add(id);
-      for (const path of wholeRollouts) {
-        if (!text.split(/\r?\n/).some(line => referencesCandidate(line, source, path))) continue;
-        wholeRollouts.delete(path);
-        for (const section of sections) if (section.path === path) retained.add(section);
-        // A retained rollout may itself refer to another source or raw thread.
-        remaining.delete(path);
-        remaining.set(path, files.get(path) ?? "");
+      for (const id of threadReferences(text, true)) raw.get(id)?.forEach(retain);
+      if (!rollouts.size) continue;
+      const lines = text.split(/\r?\n/);
+      for (const [path, ranges] of rollouts) {
+        if (source === path || !lines.some(line => referencesCandidate(line, source, path))) continue;
+        rollouts.delete(path);
+        ranges.forEach(retain);
       }
-    }
-    for (const section of sections) {
-      if (section.kind !== "raw") continue;
-      const id = section.content.match(/^## Thread `([^`]+)`/)?.[1];
-      if (id && threads.has(id)) retained.add(section);
     }
     let reason: string | null = null;
     for (const section of retained) {
