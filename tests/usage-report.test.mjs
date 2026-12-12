@@ -426,6 +426,28 @@ test("a resumed file repeating the previous lifetime total at a new time adds no
   }
 });
 
+test("a restamped counter cannot hide new compaction usage when a session resumes", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-resume-compact-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (name, start, rows) => writeFileSync(join(home, name), [record(start, "session_meta", { id: "same" }), ...rows].map(r => JSON.stringify(r)).join("\n"));
+  write("first.jsonl", 0, [count(10, 100)]);
+  const repeated = count(20, 100);
+  const usage = repeated.payload.info.total_token_usage;
+  repeated.payload.info.last_token_usage = usage;
+  write("resume.jsonl", 15, [usageRecord(16, "compact", usage), compacted("compact", 17), repeated, count(30, 130)]);
+  for (const start of [0, 15]) {
+    const data = await readUsageData(epoch + start, epoch + 100, { home, roots: [home] });
+    assert.equal(buildUsageReport(data).summary.total_tokens, start ? 130 : 230);
+    assert.equal(data.events.filter(event => event.responseId === "compact").length, 1);
+  }
+  // A later matching increment really covers this compaction.
+  write("resume.jsonl", 15, [usageRecord(16, "compact", usage), compacted("compact", 17), repeated,
+    event(30, "token_count", { info: { total_token_usage: { input_tokens: 180, output_tokens: 20 } } })]);
+  const covered = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
+  assert.equal(buildUsageReport(covered).summary.total_tokens, 200);
+  assert.ok(!covered.events.some(event => event.responseId));
+});
+
 test("resumed segments subtract only a full-vector baseline proven by an earlier source of the same session", async () => {
   const home = mkdtempSync(join(tmpdir(), "codex-usage-resumed-"));
   try {

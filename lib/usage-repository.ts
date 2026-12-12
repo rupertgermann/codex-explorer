@@ -37,7 +37,15 @@ function tokens(value: unknown): Tokens | null {
 
 const sameTokens = (a: Tokens, b: Tokens) => TOKEN_FIELDS.every(key => a[key] === b[key]);
 const validTokens = (usage: Tokens) => usage.total_tokens === usage.input_tokens + usage.output_tokens && usage.cached_input_tokens <= usage.input_tokens && usage.reasoning_output_tokens <= usage.output_tokens;
-type CompactionRequest = { event: UsageEvent; threadUsage: Tokens | null; owned: boolean; coveringCounter: Pick<UsageEvent, "t" | "turn"> | null; rewritten?: boolean };
+type CompactionRequest = {
+  event: UsageEvent; threadUsage: Tokens | null; owned: boolean; rewritten?: boolean;
+  coveringCounter: Pick<UsageEvent, "t" | "turn"> | null;
+  initialCounter?: UsageEvent;
+};
+
+function coversRequest(request: CompactionRequest, delta: Tokens, total: Tokens) {
+  return sameTokens(request.event.usage, delta) || request.threadUsage && sameTokens(request.threadUsage, total);
+}
 
 type Turn = { start?: number; end?: number; actualStart?: number; actualEnd?: number; last: number; firstEvent?: number; contexts: (Dimensions & { t: number })[] };
 
@@ -87,6 +95,7 @@ export async function readUsageData(since: number, until: number, options: Usage
   const seenFiles = new Map<string, string>();
   const compactions = new Map<string, CompactionRequest>();
   const accountedCompactions = new Set<string>();
+  const initialCoverage = new Map<UsageEvent, { responseId: string; request: CompactionRequest }>();
   const initialSnapshots: { event: UsageEvent; total: Tokens; last: Tokens | null }[] = [];
   const counterSnapshots: { sessionId: string; source: string; t: number; total: Tokens }[] = [];
   const catalogs = await Promise.all(roots.map(async root => ({ root, sessions: (await new SessionRepository(root).catalog({ refresh: true, signal: options.signal })).sessions })));
@@ -237,13 +246,16 @@ export async function readUsageData(since: number, until: number, options: Usage
         if (!inherited && !first && t >= since && t < until) data.coverage.undatedUsage++;
         if (!delta.total_tokens) return;
         const pending = requests.get(latestResponse);
-        if (pending && (sameTokens(pending.event.usage, delta) || pending.threadUsage && sameTokens(pending.threadUsage, total))) pending.coveringCounter ??= { t, turn: turnId };
+        const possibleResume = initial && !forked && repeatedSessions.has(sid);
+        if (pending && !possibleResume && coversRequest(pending, delta, total)) pending.coveringCounter ??= { t, turn: turnId };
         const turn = getTurn();
         turn.firstEvent = Math.min(turn.firstEvent ?? t, t);
-        if (t >= since && t < until) {
+        const inRange = t >= since && t < until;
+        if (inRange || possibleResume && pending) {
           const event: UsageEvent = { ...current, t, sessionId: sid, turn: turnId, usage: delta, source, line };
-          events.push(event);
-          if (initial && !forked && repeatedSessions.has(sid)) {
+          if (inRange) events.push(event);
+          if (possibleResume) {
+            if (pending) pending.initialCounter = event;
             initialSnapshots.push({ event, total, last: tokens(object(p.info).last_token_usage) });
           }
         }
@@ -255,6 +267,7 @@ export async function readUsageData(since: number, until: number, options: Usage
         if (!request) continue;
         request.rewritten = !datedUsage(request.event);
         if (request.coveringCounter && datedUsage(request.coveringCounter)) accountedCompactions.add(responseId);
+        if (request.initialCounter && datedUsage(request.initialCounter)) initialCoverage.set(request.initialCounter, { responseId, request });
         const previous = compactions.get(responseId);
         if (!previous || request.event.t < previous.event.t || request.event.t === previous.event.t && request.owned && !previous.owned) compactions.set(responseId, request);
       }
@@ -307,11 +320,14 @@ export async function readUsageData(since: number, until: number, options: Usage
       carried.add(initial.event);
       continue;
     }
-    if (!initial.last || !validTokens(initial.last)) continue;
-    const baseline = emptyTokens();
-    for (const key of TOKEN_FIELDS) baseline[key] = initial.total[key] - initial.last[key];
-    if (TOKEN_FIELDS.some(key => baseline[key] < 0)) continue;
-    if (prior.some(snapshot => snapshot.source !== initial.event.source && snapshot.t < initial.event.t && sameTokens(snapshot.total, baseline))) initial.event.usage = initial.last;
+    if (initial.last && validTokens(initial.last)) {
+      const baseline = emptyTokens();
+      for (const key of TOKEN_FIELDS) baseline[key] = initial.total[key] - initial.last[key];
+      if (prior.some(snapshot => snapshot.source !== initial.event.source && snapshot.t < initial.event.t && sameTokens(snapshot.total, baseline))) initial.event.usage = initial.last;
+    }
+    // Only the normalized increment can cover an independent compaction request.
+    const coverage = initialCoverage.get(initial.event);
+    if (coverage && coversRequest(coverage.request, initial.event.usage, initial.total)) accountedCompactions.add(coverage.responseId);
   }
   for (const [responseId, request] of compactions) {
     const event = request.event;
