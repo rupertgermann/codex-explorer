@@ -15,7 +15,7 @@ The Aurora Studio appearance supports **Light**, **Dark**, and **System** in the
 - Opens with **⌘K** on macOS or **Ctrl+K** elsewhere
 - Searches Markdown Memory, complete session contents, and database schemas in one submitted search
 - Shows line-level context and highlighted matches, then opens the matching Memory document, session, or database schema in place
-- Displays results as each source finishes; cancellation keeps the results already found
+- Displays results as each source finishes. Cancellation stops the session scan and keeps the results already found
 - Keeps the query and results when switching workspaces; reports source-specific failures without hiding successful results
 - Searches database, table, column, type, and index metadata, not database row contents; use the table browser or Query lab for records
 
@@ -24,16 +24,16 @@ The Aurora Studio appearance supports **Light**, **Dark**, and **System** in the
 - Discovers SQLite stores in `~/.codex` and `~/.codex/sqlite`
 - Adapts to schema changes through live table, column, index, and foreign-key discovery
 - Adds focused analytics for logs, threads, memories, goals, and automations
-- Opens tables directly from the inventory, with pagination, search, sorting, and keyboard-accessible row details
+- Opens tables directly from the inventory, with pagination, literal text search, sorting, and keyboard-accessible row details. In stores of 200 MiB or more, totals are estimates. The next page is available whenever the query finds another row
 - Runs guarded `SELECT`, `WITH`, and `EXPLAIN QUERY PLAN` statements
 - Offers query templates for the discovered columns, with a generic preview for older schemas
 - Exports query results to spreadsheet-safe, UTF-8, semicolon-separated CSV
 
 ### Markdown memory
 
-- Discovers every Markdown file under `~/.codex/memories`
+- Discovers Markdown under the configured Memory root and flags a second local store when present
 - Shows compact corpus and directory counts alongside the file browser
-- Searches all memory content with file and line-level matches
+- Counts all matches and shows up to two distinct matching lines per file
 - Edits Markdown with a GFM preview, **⌘S** / **Ctrl+S** to save, confirmed discard, stale-revision detection, and atomic replacement
 - Previews and applies one confirmed Memory Forget plan, with affected-section review, confirmation of uncertain source matches, verified external backups, runtime rollback, a delete tombstone, and manual resurfacing checks
 - Previews and applies **Forget project…** for one directory and its descendants, with exact directory confirmation, removal of matching active Memory database rows, verified external backups, coordinated Markdown/SQLite rollback, retained shared Memories, and a verified result
@@ -44,7 +44,7 @@ See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual
 ### Session archive
 
 - Indexes plain `.jsonl` and Zstandard-compressed `.jsonl.zst` sessions under `~/.codex/sessions` without scanning the full archive on page load
-- Caches the catalog until explicitly refreshed and filters sessions by project, month, and provenance, with a single reset action
+- Caches the catalog and refreshes it when a search result is missing. Months and days use local time. Unreadable files are reported alongside the available sessions
 - Browses human messages and tool calls from current and legacy session formats, excluding explicitly tagged injected context and deduplicating mirrored conversation records
 - Distinguishes user, Codex-subtask, automation, and legacy sessions and browses their parent-child relationships as an expandable thread forest; lists reveal more sessions in batches
 - Streams complete transcripts on demand and exposes every file through a bounded, byte-paginated Raw JSONL viewer
@@ -53,7 +53,7 @@ See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual
 ### Usage report
 
 - Scans plain and Zstandard-compressed active and archived sessions on demand, with cancellation and deduplication of repeated counters and copied events. Plain copies take precedence within a directory; active copies take precedence over the same archived rollout
-- Groups input, cached input, output, and reasoning tokens by model, reasoning effort, and historical speed (fast / normal / unknown), with separate main-session and subagent totals
+- Groups input, cached input, output, and reasoning tokens by model, reasoning effort, and historical speed, with separate main-session and subagent totals
 - Reports active session hours, overlap-merged active clock hours, per-session model breakdowns, and one-hour or six-hour usage windows
 - Charts hourly usage alongside recorded account quota, with day/range selection, zoom, pan, fullscreen, and daily totals
 - Separates quota limit IDs and windows, explains resets and unreliable gaps, and compares only continuously isolated local activity; includes data-quality diagnostics
@@ -64,7 +64,9 @@ See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual
 
 Open **Usage report** to see the last successfully generated report automatically, including after a page reload or app restart. If no report exists, choose the start and end in your local timezone and press **Generate report**. To include new telemetry, adjust the period as needed and press **Regenerate report**. The end is exclusive. Scanning is explicit and cancellable; the previous report remains available during generation and after a failed or cancelled scan. Changing model, effort or speed filters reuses the saved telemetry. Session rows show their own filtered usage, with model breakdowns and one-hour or six-hour windows. CSV exports use UTC timestamps.
 
-The latest successful telemetry is stored atomically in the gitignored `.cache/usage-reports/` directory, separately for each configured Codex home and pair of session roots. Session and Memory sources remain unchanged; cached telemetry stays on your machine.
+Choose up to 3,660 days per report. The table shows windows in batches of 240 and exports the entire selected range. After an update, use **Regenerate report** to apply accounting corrections to previously saved results.
+
+The latest successful telemetry is stored atomically in the gitignored `.cache/usage-reports/` directory, separately for each configured Codex home and pair of session roots. Session and Memory sources remain unchanged. Cached telemetry stays on your machine.
 
 Regeneration reuses unchanged file headers and normalized reporting evidence. The app stores evidence in the gitignored `.cache/usage-evidence/` directory so it can be reused after a restart. The first scan builds this cache and can take longer. Revision checks include file identity, size, modification time, and change time. Changed files and files with more than 64 MiB of normalized evidence are scanned again. The cache contains no conversation text, but it can contain session identifiers, paths, timestamps, and usage data. It is independent of the selected report period. You can delete the evidence cache to reclaim space; the next scan rebuilds it. Entries for removed source files remain until the cache is deleted.
 
@@ -72,12 +74,17 @@ The running process also keeps an estimated 64 MiB of evidence and 8 MiB of head
 
 All report processing runs in the app's TypeScript runtime; no Python process, external account API, or private reference-report directory is required.
 
-Tokens are input + output; cached input and reasoning output are subsets. Repeated cumulative counters and duplicated files do not add usage twice. Forks without replayed counters start from their first recorded request rather than inherited lifetime usage. Foreign thread snapshots and resumed segments with a matching earlier counter establish inherited baselines. Separate compaction usage records are matched to their compaction marker by response ID and included once unless already covered by a cumulative counter. Model and effort come from each turn context; speed comes from historical `service_tier` settings (`priority` = fast, `default` = normal). Missing settings remain unknown. Active session hours exclude pauses between turns and count concurrent sessions separately; active clock hours merge overlap. Missing task boundaries make rates approximate. Usage from restored streams is excluded when its recorded time cannot be reconciled with explicit task boundaries. Short task-start logging delays preserve requests inside those boundaries. Shifted task timestamps still make activity approximate and block unsafe quota attribution.
+Tokens are input + output. Cached input and reasoning output are subsets. Invalid counters leave the last valid baseline intact. Equal increments at the same timestamp count separately within a file. An active rollout takes precedence over an archived copy with the same session ID and uncompressed filename, even if the directory changed. Forks without replayed counters start from their first recorded request. Foreign thread snapshots and resumed segments with a matching earlier counter establish inherited baselines. Separate compaction usage records are matched to their compaction marker by response ID and included once unless already covered by a cumulative counter.
+
+Explorer reads recorded model and effort values, including `gpt-6.3-astra` and `max`. It makes no model requests. Historical `service_tier` values `priority` and `fast` map to fast, `default` and `normal` to normal. Automatic or unavailable settings count as unknown. Earlier `ultrafast` records remain distinct. The [GPT-6.3 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra) describes persistent reasoning as a separate mode. Explorer never infers it from effort or elapsed time.
+
+Active session hours exclude pauses between turns and count concurrent sessions separately. Active clock hours merge overlap. Missing task boundaries make rates approximate. Usage from restored streams is excluded when its recorded time cannot be reconciled with explicit task boundaries. Short task-start logging delays preserve requests inside those boundaries. Shifted task timestamps still make activity approximate and block unsafe quota attribution.
 
 Quota is account-wide, so model filters never alter its timeline. Each limit ID/window is kept separate. Resets, stale readings and gaps over five minutes break the line. Comparisons require continuous isolated local activity, matching model/effort/speed and a configurable minimum measured duration. Percentage points are observations, not token prices or proof that one setting is cheaper; remote usage is unobserved. The data-quality section reports skipped telemetry and unknown speed.
 
 ## Privacy & security
 
+- Markdown previews in Memory and Sessions display image descriptions without fetching embedded images.
 - Database browsing and queries use SQLite's read-only flag; the query endpoint rejects write and schema-changing statements. The only database mutation is a separately confirmed **Forget project…** transaction, which deletes matching `stage1_outputs` rows from the single active `memories_<version>.sqlite` store. Scheduler jobs and development/snapshot databases remain unchanged.
 - Memory files change only when you explicitly press **Save**, **Apply Forget plan**, or confirm the separate advanced **Delete orphaned file…** workflow. Save rejects stale revisions before atomic replacement. Forget remains the only regular deletion path. Orphan cleanup blocks referenced files, session-linked files, positive Memories, and aggregate files; it revalidates the exact revision and verifies an external backup before deleting one confirmed file.
 - Forget uses verified backups outside the Memory corpus and attempts coordinated rollback on runtime failures without overwriting concurrent changes. A hard process or system crash can require manual recovery. Forget is not complete erasure: backups, tombstones, and session history remain, and there is no automatic resurfacing watcher or user-facing Undo.
@@ -105,6 +112,8 @@ Then open [http://localhost:3333](http://localhost:3333).
 | `CODEX_MEMORY_DIRECTORY` | `$CODEX_HOME/memories` | Markdown memory root |
 | `CODEX_SESSIONS_DIRECTORY` | `$CODEX_HOME/sessions` | JSONL session archive root |
 | `CODEX_ARCHIVED_SESSIONS_DIRECTORY` | `$CODEX_HOME/archived_sessions` | Archived JSONL root inspected read-only for usage reports, Project Forget provenance, and orphan dependencies |
+
+[Codex can populate both `memories` and `memories_v2`](https://developers.openai.com/codex/memories/). Explorer keeps one configured Markdown root for search, edits, and verification. To inspect the other store, set `CODEX_MEMORY_DIRECTORY` to its absolute path and restart Explorer. Project Forget also checks the active Memory database under `CODEX_HOME`. Codex may regenerate files in the background. Use the Codex memory settings to control future generation.
 
 ```bash
 CODEX_DB_DIRECTORY=/absolute/path/to/databases npm run dev -- --hostname 127.0.0.1

@@ -2,6 +2,8 @@
 
 Mit **Memory Forget** entfernst du eine einzelne, sichtbare Memory kontrolliert aus dem lokalen Markdown-Memory-Corpus. **Forget project…** entfernt die Memories eines Projektverzeichnisses aus Markdown und der aktiven Memory-Datenbank. Beide Wege zeigen vor dem ersten Schreibzugriff die betroffenen Quellen an. Erst **Apply Forget plan** führt den bestätigten Plan aus.
 
+Prüfe zuerst den angezeigten Speicherpfad. [Codex kann zwei Memory-Verzeichnisse verwenden](https://developers.openai.com/codex/memories/). Explorer durchsucht und bearbeitet nur das konfigurierte Markdown-Verzeichnis. Standardmäßig ist das `$CODEX_HOME/memories`. Für `memories_v2` kannst du `CODEX_MEMORY_DIRECTORY` auf dessen absoluten Pfad setzen und Explorer neu starten. Die zweite Markdown-Kopie bleibt bei einer Löschung erhalten. Codex kann Inhalte im Hintergrund erneut erzeugen. Das steuerst du über die Memory-Einstellungen in Codex.
+
 ## Wo finde ich die Funktion?
 
 1. Öffne links **Markdown memory**.
@@ -30,7 +32,9 @@ Bei genau einem eindeutigen Treffer wird die dauerhafte Quelle automatisch best�
 2. Klicke **Update plan**.
 3. Prüfe die neu berechnete Liste unter **Exact affected sections**.
 
-Kann die App keinen sicheren Plan bilden, erklärt sie den Grund und deaktiviert **Apply Forget plan**. **Close** beendet die Vorschau ohne Änderungen.
+Jede Änderung an der Auswahl sperrt **Apply Forget plan**, bis du den Plan mit **Update plan** neu berechnet hast. Zwei unterschiedliche Pfade gelten auch bei gleichem Begleittext als unterschiedliche Quellen. Wenn die Auswahl eine ganze Task Group umfasst, siehst du deren vollständigen Inhalt in der Vorschau. Bleibt ein anderer angebotener Eintrag derselben Gruppe abgewählt, beschränkt Explorer die Änderung dort auf die bestätigten Abschnitte.
+
+Explorer erhält vollständige Rollout-Dateien und Raw-Threads, auf die verbleibende Inhalte verweisen. Steckt die zu löschende Memory noch in einer solchen gemeinsamen Quelle, blockiert die Vorschau die Ausführung. **Close** beendet die Vorschau ohne Änderungen.
 
 Die Zuordnung läuft vollständig lokal und regelbasiert. Es wird kein externes Modell aufgerufen und keine freie semantische Entscheidung an eine KI delegiert.
 
@@ -40,13 +44,13 @@ Die Zuordnung läuft vollständig lokal und regelbasiert. Es wird kein externes 
 
 Die Vorschau umfasst das ausgewählte Verzeichnis und seine echten Unterverzeichnisse: `/work/app` schließt `/work/app/packages/ui` ein, aber nicht `/work/application`. Projektbelege stammen ausschließlich aus `applies_to: cwd=…` der dauerhaften Task Groups und `session_meta` der aktiven oder archivierten Sessions. Freie Pfadnennungen sind keine Projektzuordnung.
 
-Angezeigt werden die exakten betroffenen Markdown-Abschnitte mit Zeilenbereichen, Quelldateien, vollständige passende `stage1_outputs`-Zeilen, gemeinsam genutzte Memories, die bleiben, sowie die Zahl unverändert bleibender Sessions. Ein Summary-Eintrag bleibt erhalten, solange eine dauerhafte Quelle außerhalb des gewählten Verzeichnisses besteht. Nur ähnliche Texte, fehlende Quellen oder widersprüchliche Projektbelege erzeugen einen ausdrücklichen Blocker. Ungültige Pfade, leere Treffer und Ziele über alle projektbezogenen Task Groups sind ebenfalls nicht ausführbar.
+Angezeigt werden die exakten betroffenen Markdown-Abschnitte mit Zeilenbereichen, Quelldateien, vollständige passende `stage1_outputs`-Zeilen, gemeinsam genutzte Memories, die bleiben, sowie die Zahl unverändert bleibender Sessions. Ein Summary-Eintrag bleibt erhalten, solange eine dauerhafte Quelle außerhalb des gewählten Verzeichnisses besteht. Nur ähnliche Texte, fehlende Quellen oder widersprüchliche Projektbelege erzeugen einen ausdrücklichen Blocker. Ungültige Pfade, das Wurzelverzeichnis, leere Treffer und Ziele über alle projektbezogenen Task Groups sind gesperrt. Gibt es keine solchen Gruppen, darf ein Projekt auch nicht alle aktiven Datenbankzeilen umfassen. Ungeklärte Sitzungsmetadaten blockieren sowohl die Projektlöschung als auch die Bereinigung verwaister Dateien.
 
 Als aktiver Memory-Speicher gilt die einzige Datei `memories_<Version>.sqlite` direkt im konfigurierten `CODEX_HOME`. Mehrere passende Dateien blockieren die Vorschau; Entwicklungs- und Snapshot-Datenbanken werden nicht verwendet. Die App liest eine kurzlebige private Kopie einschließlich WAL und entfernt sie danach. Dadurch bleiben auch die SQLite-WAL-Nebendateien des Originals unverändert. Ändert sich die Datenbank während des Kopierens, muss die Vorschau erneuert werden.
 
 Vorschau, Aktualisierung und Abbruch verändern keinen lokalen Speicher. Für **Apply Forget plan** muss der vollständige angezeigte Verzeichnispfad im Feld **Confirm project directory** exakt wiederholt werden. Eine neue Vorschau oder ein anderes Ziel löscht die Bestätigung.
 
-Projekt-Apply prüft den vollständigen Plan nach dem externen Backup erneut. Alle ursprünglichen betroffenen Dateien und vollständigen Datenbankzeilen sind im Backup mit überprüfter Revision dokumentiert. Die aktive SQLite-Datenbank bleibt während der Anwendung für andere Schreibzugriffe gesperrt. Nur passende `stage1_outputs` werden gelöscht; Scheduler-Jobs, Session-JSONL und Entwicklungs- oder Snapshot-Datenbanken bleiben erhalten.
+Projekt-Apply prüft den vollständigen Plan nach dem externen Backup erneut. Alle ursprünglichen betroffenen Dateien und vollständigen Datenbankzeilen sind im Backup mit überprüfter Revision dokumentiert. Die aktive SQLite-Datenbank bleibt während der Anwendung für andere Schreibzugriffe gesperrt. Nur passende `stage1_outputs` werden gelöscht. Zusätzliche Änderungen durch Trigger oder Fremdschlüssel lösen einen Rollback aus. Scheduler-Jobs, Session-JSONL und Entwicklungs- oder Snapshot-Datenbanken bleiben erhalten.
 
 Leere Quelldateien werden nur entfernt, wenn keine externe Memory-Referenz bestehen bleibt. Summary, `MEMORY.md` und `raw_memories.md` werden nie gelöscht. Gemeinsam genutzte Memories und nicht betroffene Inhalte bleiben erhalten. Ein konsolidierter Tombstone benennt das vergessene Projekt.
 
@@ -58,7 +62,7 @@ Klicke erst nach der Prüfung auf **Apply Forget plan**. Die App führt dann fol
 
 1. Sie prüft die Hashes aller geplanten Dateien erneut. Eine zwischen Vorschau und Anwendung veränderte Datei stoppt den Vorgang.
 2. Sie legt außerhalb des Memory-Corpus ein Backup der Originaldateien und ein `manifest.json` an. Beim Standardpfad `~/.codex/memories` liegt der Backup-Bereich unter `~/.codex/memory-forget-backups`.
-3. Sie entfernt nur die bestätigten Abschnitte und erhält benachbarte, nicht zugehörige Inhalte.
+3. Sie berechnet den Plan nach dem Backup erneut. Neue Verweise, die den Löschumfang ändern, stoppen die Ausführung. Anschließend entfernt die App die angezeigten Abschnitte.
 4. Sie schreibt einen Delete-Tombstone.
 5. Sie prüft unmittelbar, ob noch eine positive Kopie der Memory gefunden wird.
 

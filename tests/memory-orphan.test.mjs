@@ -80,6 +80,37 @@ test("inspection resolves relative Markdown links to the candidate", async () =>
   assert.deepEqual(plan.incomingReferences.map(({ path, line }) => [path, line]), [["rollout_summaries/other.md", 3]]);
 });
 
+test("orphan inspection recognizes angle-bracket links with spaces and alternate list markers", async () => {
+  const { memoryRoot, service } = fixture();
+  const path = "rollout_summaries/keep this.md";
+  writeFileSync(join(memoryRoot, path), "# Evidence\n");
+  writeFileSync(join(memoryRoot, "rollout_summaries/other.md"), "[Evidence](<keep this.md#heading>)\n[reference]: <keep this.md>\n");
+  const linked = await service.inspect(path);
+  assert.equal(linked.eligible, false);
+  assert.deepEqual(linked.incomingReferences.map(ref => ref.line), [1, 2]);
+  writeFileSync(join(memoryRoot, "rollout_summaries/candidate.md"), "* Keep the build local.\n+ Run checks.\n  1. Review results.\n");
+  const positive = await service.inspect("rollout_summaries/candidate.md");
+  assert.equal(positive.eligible, false);
+  assert.deepEqual(positive.positiveMemories.map(item => item.line), [1, 2, 3]);
+});
+
+test("orphan checks resolve large session headers and reject unresolved metadata", async () => {
+  const { memoryRoot, activeSessionsRoot, service } = fixture();
+  const path = "rollout_summaries/candidate.md";
+  writeFileSync(join(memoryRoot, path), "thread_id: linked-session\n");
+  const file = join(activeSessionsRoot, "rollout-2026-03-01-linked-session.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: "linked-session", base_instructions: { text: "x".repeat(132000) } } }) + "\n");
+  const linked = await service.inspect(path);
+  assert.equal(linked.eligible, false);
+  assert.equal(linked.sessionLinks[0].id, "linked-session");
+  writeFileSync(file, '{"type":"session_meta","payload":');
+  const uncertain = await service.inspect(path);
+  assert.equal(uncertain.eligible, false);
+  assert.match(uncertain.reason, /metadata/i);
+  writeFileSync(file, '{"type":"event_msg"}\n{"type":"session_meta","payload":{"id":"linked-session"}}\n');
+  assert.equal((await service.inspect(path)).eligible, false);
+});
+
 test("inspection works when an aggregate file is absent", async () => {
   const { memoryRoot, service } = fixture();
   rmSync(join(memoryRoot, "raw_memories.md"));

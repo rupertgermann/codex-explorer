@@ -6,7 +6,12 @@ export const runtime = "nodejs";
 
 export async function GET(request: NextRequest) {
   try {
-    return NextResponse.json(await new SessionRepository().catalog({ refresh: request.nextUrl.searchParams.get("refresh") === "1" }), {
+    const catalog = await new SessionRepository().catalog({
+      refresh: request.nextUrl.searchParams.get("refresh") === "1",
+      allowPartial: true,
+      signal: request.signal,
+    });
+    return NextResponse.json(catalog, {
       headers: { "Cache-Control": "no-store" },
     });
   } catch (error) {

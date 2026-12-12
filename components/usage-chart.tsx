@@ -36,7 +36,7 @@ function Plot({ hours, models, series, cycles, range, changeRange, expanded }: O
   }, []);
   const visible = hours.filter(b => b.start < range[1] && b.end > range[0]);
   const left = width < 480 ? 46 : 65, right = width - 48, top = 30, bottom = height - 40;
-  const maximum = Math.max(1, ...visible.map(b => b.total_tokens));
+  const maximum = visible.reduce((max, bucket) => Math.max(max, bucket.total_tokens), 1);
   const span = range[1] - range[0];
   const x = (t: number) => left + (t - range[0]) / span * (right - left);
   const y = (n: number) => bottom - n / maximum * (bottom - top);
@@ -73,6 +73,7 @@ function Plot({ hours, models, series, cycles, range, changeRange, expanded }: O
       <text x={left} y={15} className="fill-[var(--chart-axis)] text-[11px]">Tokens / hour</text><text x={right} y={15} textAnchor="end" className="fill-[var(--chart-axis)] text-[11px]">Remaining %</text>
       <g clipPath={`url(#${clip})`}>
         {visible.map(bucket => {
+          if (!bucket.total_tokens) return null;
           let base = 0;
           return models.map(model => {
             const n = bucket.series[model.key] ?? 0, before = base; base += n;

@@ -44,6 +44,7 @@ export type MemorySearchResult = {
 
 export type MemoryCatalog = {
   root: string;
+  alternateRoot?: string;
   files: MemoryFileSummary[];
   directories: string[];
   totals: { files: number; bytes: number; words: number; headings: number };
@@ -160,17 +161,20 @@ export class MemoryRepository {
   readonly root: string;
 
   constructor(root = codexMemoryRoot()) {
-    this.root = resolve(root);
+    this.root = resolve(/* turbopackIgnore: true */ root);
+  }
+
+  paths() {
+    return existsSync(this.root) ? markdownPaths(this.root).sort((a, b) => a.localeCompare(b)) : [];
   }
 
   catalog(): MemoryCatalog {
-    if (!existsSync(this.root)) {
-      return { root: this.root, files: [], directories: [], totals: { files: 0, bytes: 0, words: 0, headings: 0 }, topTerms: [] };
-    }
-
+    // Codex can populate both stores. Keep all operations scoped to the configured one.
+    const name = basename(this.root);
+    const sibling = name === "memories" ? "memories_v2" : name === "memories_v2" ? "memories" : null;
+    const alternateRoot = sibling && join(dirname(this.root), sibling);
     const termCounts = new Map<string, number>();
-    const files = markdownPaths(this.root)
-      .sort((left, right) => left.localeCompare(right))
+    const files = this.paths()
       .map((path) => {
         const absolutePath = join(this.root, path);
         const content = readFileSync(absolutePath, "utf8");
@@ -184,6 +188,7 @@ export class MemoryRepository {
 
     return {
       root: this.root,
+      alternateRoot: alternateRoot && existsSync(alternateRoot) ? alternateRoot : undefined,
       files,
       directories: [...new Set(files.map((file) => file.directory))].sort(),
       totals: {
@@ -213,16 +218,19 @@ export class MemoryRepository {
     return markdownPaths(this.root)
       .map((path) => {
         const content = readFileSync(join(this.root, path), "utf8");
-        const matches = content.split(/\r?\n/).flatMap((line, index) => {
+        const matches: MemorySearchMatch[] = [];
+        let matchCount = 0;
+        content.split(/\r?\n/).forEach((line, index) => {
           const normalized = line.toLocaleLowerCase();
-          const occurrences = normalized.split(needle).length - 1;
-          return occurrences > 0
-            ? Array.from({ length: occurrences }, () => ({ line: index + 1, excerpt: line.trim().slice(0, 240) }))
-            : [];
+          const first = normalized.indexOf(needle);
+          if (first < 0) return;
+          if (matches.length < 2) {
+            const start = Math.max(0, Math.min(first - Math.floor((240 - needle.length) / 2), line.length - 240));
+            matches.push({ line: index + 1, excerpt: line.slice(start, start + 240).trim() });
+          }
+          for (let offset = first; offset >= 0; offset = normalized.indexOf(needle, offset + needle.length)) matchCount++;
         });
-        return matches.length > 0
-          ? { path, title: title(content, path), matches, matchCount: matches.length }
-          : null;
+        return matchCount ? { path, title: title(content, path), matches, matchCount } : null;
       })
       .filter((result): result is MemorySearchResult => result !== null)
       .sort((left, right) => right.matchCount - left.matchCount || left.path.localeCompare(right.path));

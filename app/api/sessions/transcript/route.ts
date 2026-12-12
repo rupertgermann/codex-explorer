@@ -18,15 +18,15 @@ export function GET(request: NextRequest) {
 
   const encoder = new TextEncoder();
   const abortController = new AbortController();
-  request.signal.addEventListener("abort", () => abortController.abort(), { once: true });
+  const signal = AbortSignal.any([request.signal, abortController.signal]);
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send = (value: unknown) => controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
       try {
-        const detail = await repository.scanFull(path, send, abortController.signal);
+        const detail = await repository.scanFull(path, send, signal);
         send({ type: "complete", session: { ...detail, entries: undefined } });
       } catch (error) {
-        if (!abortController.signal.aborted) send({ type: "error", error: error instanceof Error ? error.message : "Could not scan complete transcript." });
+        if (!signal.aborted) send({ type: "error", error: error instanceof Error ? error.message : "Could not scan complete transcript." });
       } finally {
         try {
           controller.close();

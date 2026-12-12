@@ -9,9 +9,13 @@ export async function GET(request: NextRequest) {
     const query = request.nextUrl.searchParams.get("q")?.trim() ?? "";
     if (query.length < 3) throw new Error("Enter at least 3 characters.");
     if (query.length > 200) throw new Error("Search queries are limited to 200 characters.");
-    const results = await new SessionRepository().search(query);
+    const unreadable: string[] = [];
+    const results = await new SessionRepository().search(query, {
+      signal: request.signal,
+      onUnreadable: path => unreadable.push(path),
+    });
     return NextResponse.json(
-      { query, results },
+      { query, results, unreadable },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {

@@ -42,14 +42,44 @@ test("previews, applies, and manually rechecks one visible Summary Memory", asyn
   await page.getByRole("button", { name: "Forget…" }).first().click();
   const dialog = page.getByRole("dialog", { name: "Forget this Memory?" });
   await expect(dialog.getByText("Confirm the durable sources")).toBeVisible();
-  await dialog.getByRole("button", { name: "Update plan" }).click();
+  const source = dialog.getByRole("checkbox");
+  const update = dialog.getByRole("button", { name: "Update plan" });
+  const apply = dialog.getByRole("button", { name: "Apply Forget plan" });
+  await expect(source).not.toBeChecked();
+  await expect(update).toBeDisabled();
+  await source.check();
+  await update.click();
   await expect(dialog.getByText("Exact affected sections (5)")).toBeVisible();
-  await dialog.getByRole("button", { name: "Apply Forget plan" }).click();
+  await expect(apply).toBeEnabled();
+  await source.uncheck();
+  await expect(apply).toBeDisabled();
+  await expect(dialog.getByText(/Exact affected sections/)).toHaveCount(0);
+  await source.check();
+  await expect(apply).toBeDisabled();
+  await update.click();
+  await apply.click();
 
   await expect(dialog.getByText("Memory removed and verified; delete tombstone written.")).toBeVisible();
   await expect(dialog.getByText("memory_summary.md", { exact: true }).last()).toBeVisible();
   await dialog.getByRole("button", { name: "Recheck now" }).click();
   await expect(dialog.getByText("No positive copy currently appears in the Memory corpus.")).toBeVisible();
+});
+
+test("Memory preview displays the image description without contacting the image server", async ({ page }) => {
+  const requests: string[] = [];
+  await page.route("https://external.invalid/**", route => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Markdown memory" }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Memory Markdown").fill("![Project diagram](https://external.invalid/diagram.png)");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  const preview = page.getByRole("region", { name: "Memory preview" });
+  await expect(preview).toContainText("Project diagram");
+  await expect(preview.locator("img")).toHaveCount(0);
+  expect(requests).toEqual([]);
 });
 
 test("reaches orphan deletion only through the dedicated advanced workflow", async ({ page }) => {

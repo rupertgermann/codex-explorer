@@ -146,11 +146,11 @@ test("usage counts compressed live and archived sessions once, preferring plain 
     writeFileSync(join(home, root, path), path.endsWith(".zst") ? zstdCompressSync(content) : content);
   };
   try {
-    write("sessions", "copy.jsonl", "main", 100);
-    write("sessions", "copy.jsonl.zst", "main", 9999);
+    write("sessions/2026/09/04", "copy.jsonl", "main", 100);
+    write("sessions/2026/09/04", "copy.jsonl.zst", "main", 9999);
     write("archived_sessions", "copy.jsonl.zst", "main", 9999);
     write("sessions", "compressed.jsonl.zst", "child", 50);
-    write("archived_sessions", "archived.jsonl.zst", "archived", 40);
+    write("archived_sessions", "compressed.jsonl.zst", "archived", 40);
     const data = await readUsageData(epoch, epoch + 100, { home });
     assert.equal(buildUsageReport(data).summary.total_tokens, 190);
     assert.equal(data.events.length, 3);
@@ -160,6 +160,75 @@ test("usage counts compressed live and archived sessions once, preferring plain 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("a copied session with no reliable header time is scanned for historical usage", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-estimated-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const rows = [{ type: "session_meta", payload: { id: "history", base_instructions: { text: "x".repeat(132000) } } },
+    { ...count(1, 100), timestamp: "2001-01-01T00:00:10Z" }];
+  writeFileSync(join(home, "copy.jsonl"), rows.map(r => JSON.stringify(r)).join("\n"));
+  const start = Date.parse("2001-01-01T00:00:00Z") / 1000;
+  const data = await readUsageData(start, start + 60, { home, roots: [home] });
+  assert.equal(buildUsageReport(data).summary.total_tokens, 100);
+  assert.equal(data.coverage.scanned, 1);
+});
+
+test("invalid absolute counters and impossible increments never replace a valid baseline", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-invalid-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const invalid = count(2, 200);
+  invalid.payload.info.total_token_usage.total_tokens = 1000;
+  const rows = [record(0, "session_meta", { id: "test" }), count(1, 100, 50), invalid,
+    count(3, 300, 75), event(3.1, "token_count", { info: { total_token_usage: { unrecognized: 10 } } }),
+    count(3.2, 350, -1), count(4, 400, 0), count(5, 500, 100)];
+  writeFileSync(join(home, "test.jsonl"), rows.map(r => JSON.stringify(r)).join("\n"));
+  const data = await readUsageData(epoch, epoch + 10, { home, roots: [home] });
+  assert.deepEqual(data.events.map(e => e.usage.total_tokens), [100, 200, 200]);
+  assert.equal(buildUsageReport(data).summary.cached_input_tokens, 100);
+  assert.equal(data.coverage.invalidUsage, 4);
+});
+
+test("equal increments with tied timestamps retain their occurrence count across partial copies", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-tied-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const rows = [record(0, "session_meta", { id: "same" }), count(1, 100), count(1, 200), count(1, 300), count(1, 400)];
+  for (const [file, length] of [["a", 3], ["b", 5], ["c", 4]]) {
+    writeFileSync(join(home, file + ".jsonl"), rows.slice(0, length).map(r => JSON.stringify(r)).join("\n"));
+  }
+  const data = await readUsageData(epoch, epoch + 10, { home, roots: [home] });
+  assert.equal(buildUsageReport(data).summary.total_tokens, 400);
+  assert.equal(data.events.length, 4);
+  assert.equal(data.coverage.duplicateEvents, 5);
+});
+
+test("historical speed settings keep legacy ultrafast distinct and auto unknown across model changes", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-tiers-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const rows = [record(0, "session_meta", { id: "tiers" }),
+    settings(1, "tiers", "ultrafast"), context(2, "legacy", "gpt-6.2-astra", "high"), count(3, 100),
+    record(4, "turn_context", { turn_id: "new", model: "gpt-6.3-astra", reasoning_effort: "max", service_tier: "fast" }), count(5, 150),
+    settings(6, "tiers", "auto"), count(7, 180)];
+  writeFileSync(join(home, "tiers.jsonl"), rows.map(r => JSON.stringify(r)).join("\n"));
+  const data = await readUsageData(epoch, epoch + 10, { home, roots: [home] });
+  assert.equal(buildUsageReport(data, { speed: "ultrafast" }).summary.total_tokens, 100);
+  assert.equal(buildUsageReport(data, { model: "gpt-6.3-astra", effort: "max", speed: "fast" }).summary.total_tokens, 50);
+  assert.equal(buildUsageReport(data, { speed: "unknown" }).summary.total_tokens, 30);
+});
+
+
+test("a fork rejects an impossible last request but preserves its valid lifetime baseline", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-fork-invalid-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const [id, last] of [["overflow", { input_tokens: 890, output_tokens: 10 }], ["subset", { input_tokens: 50, output_tokens: 20 }]]) {
+    const first = count(10, 100);
+    first.payload.info.last_token_usage = last;
+    const rows = [record(0, "session_meta", { id, forked_from_id: "parent" }),
+      event(1, "task_started", { turn_id: "own" }), first, count(20, 110)];
+    writeFileSync(join(home, id + ".jsonl"), rows.map(r => JSON.stringify(r)).join("\n"));
+  }
+  const data = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
+  assert.equal(data.coverage.invalidUsage, 2);
+  assert.deepEqual(data.events.map(e => e.usage.total_tokens), [10, 10]);
+});
 
 test("the first snapshot of a compressed fork counts its last request rather than inherited lifetime usage", async () => {
   const home = mkdtempSync(join(tmpdir(), "codex-usage-inherited-"));
@@ -340,6 +409,43 @@ test("a foreign thread's exact carried counter is a baseline, including its inhe
     const data = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
     assert.deepEqual(data.events.map(e => e.usage.total_tokens), [50]);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("a resumed file repeating the previous lifetime total at a new time adds no tokens", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-resume-unchanged-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (name, start, rows) => writeFileSync(join(home, name), [record(start, "session_meta", { id: "same" }), ...rows].map(r => JSON.stringify(r)).join("\n"));
+  write("original.jsonl", 0, [count(10, 100)]);
+  const repeated = count(20, 100);
+  repeated.payload.info.last_token_usage = repeated.payload.info.total_token_usage;
+  write("resumed.jsonl", 15, [repeated, count(30, 120)]);
+  for (const start of [0, 15]) {
+    const data = await readUsageData(epoch + start, epoch + 100, { home, roots: [home] });
+    assert.equal(buildUsageReport(data).summary.total_tokens, start ? 20 : 120);
+    assert.equal(data.events.some(event => event.t === epoch + 20), false);
+  }
+});
+
+test("a restamped counter cannot hide new compaction usage when a session resumes", async t => {
+  const home = mkdtempSync(join(tmpdir(), "codex-usage-resume-compact-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (name, start, rows) => writeFileSync(join(home, name), [record(start, "session_meta", { id: "same" }), ...rows].map(r => JSON.stringify(r)).join("\n"));
+  write("first.jsonl", 0, [count(10, 100)]);
+  const repeated = count(20, 100);
+  const usage = repeated.payload.info.total_token_usage;
+  repeated.payload.info.last_token_usage = usage;
+  write("resume.jsonl", 15, [usageRecord(16, "compact", usage), compacted("compact", 17), repeated, count(30, 130)]);
+  for (const start of [0, 15]) {
+    const data = await readUsageData(epoch + start, epoch + 100, { home, roots: [home] });
+    assert.equal(buildUsageReport(data).summary.total_tokens, start ? 130 : 230);
+    assert.equal(data.events.filter(event => event.responseId === "compact").length, 1);
+  }
+  // A later matching increment really covers this compaction.
+  write("resume.jsonl", 15, [usageRecord(16, "compact", usage), compacted("compact", 17), repeated,
+    event(30, "token_count", { info: { total_token_usage: { input_tokens: 180, output_tokens: 20 } } })]);
+  const covered = await readUsageData(epoch, epoch + 100, { home, roots: [home] });
+  assert.equal(buildUsageReport(covered).summary.total_tokens, 200);
+  assert.ok(!covered.events.some(event => event.responseId));
 });
 
 test("resumed segments subtract only a full-vector baseline proven by an earlier source of the same session", async () => {

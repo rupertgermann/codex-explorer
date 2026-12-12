@@ -21,41 +21,17 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { MarkdownImage } from "@/components/markdown-image";
 import { MemoryForgetDialog, type ForgetRecheck } from "@/components/memory-forget-dialog";
 import { MemoryOrphanDialog } from "@/components/memory-orphan-dialog";
 import { cn, formatBytes, formatDate, formatNumber } from "@/lib/utils";
+import type { MemoryCatalog, MemoryDocument, MemorySearchResult } from "@/lib/memory";
 import type { ForgetPlan, ForgetResult, ProjectForgetPlan } from "@/lib/memory-forget";
 import type { OrphanPlan, OrphanResult } from "@/lib/memory-orphan";
 import { isAggregateMemoryPath } from "@/lib/memory-policy";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-type MemoryFile = {
-  path: string;
-  name: string;
-  directory: string;
-  title: string;
-  size: number;
-  modifiedAt: number;
-  words: number;
-  headings: number;
-  hash: string;
-};
-
-type MemoryDocument = MemoryFile & { content: string };
-type MemoryCatalog = {
-  root: string;
-  files: MemoryFile[];
-  directories: string[];
-  totals: { files: number; bytes: number; words: number; headings: number };
-  topTerms: { term: string; count: number }[];
-};
-type SearchResult = {
-  path: string;
-  title: string;
-  matches: { line: number; excerpt: string }[];
-  matchCount: number;
-};
 async function memoryRequest<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...init });
   const data = await response.json();
@@ -82,6 +58,7 @@ const MarkdownPreview = memo(function MarkdownPreview({ content, onForgetLine }:
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          img: MarkdownImage,
           li: ({ node, children, ...props }) => {
             const line = node?.position?.start.line;
             const forgettable = line !== undefined && lines[line - 1]?.startsWith("- ");
@@ -99,7 +76,7 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
   const [editedContent, setEditedContent] = useState("");
   const [directory, setDirectory] = useState("Root");
   const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<SearchResult[] | null>(null);
+  const [searchResults, setSearchResults] = useState<MemorySearchResult[] | null>(null);
   const [view, setView] = useState<"edit" | "preview">("preview");
   const [loading, setLoading] = useState(true);
   const [documentLoading, setDocumentLoading] = useState(false);
@@ -113,7 +90,9 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
   const [forgetRecheck, setForgetRecheck] = useState<ForgetRecheck | null>(null);
   const [forgetLoading, setForgetLoading] = useState(false);
   const [forgetError, setForgetError] = useState<string | null>(null);
-  const [confirmedDurableIds, setConfirmedDurableIds] = useState<string[]>([]);
+  // Only a fresh preview can approve a changed selection, even if a box was toggled back.
+  const [pendingDurableIds, setPendingDurableIds] = useState<string[] | null>(null);
+  const selectedDurableIds = pendingDurableIds ?? (forgetPlan && !("kind" in forgetPlan) ? forgetPlan.selection.confirmedDurableIds : null) ?? [];
   const [orphanOpen, setOrphanOpen] = useState(false);
   const [orphanPlan, setOrphanPlan] = useState<OrphanPlan | null>(null);
   const [orphanResult, setOrphanResult] = useState<OrphanResult | null>(null);
@@ -194,7 +173,7 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
     const timer = setTimeout(() => {
       if (!needle) { setSearchResults(null); setSearching(false); return; }
       setSearching(true);
-      memoryRequest<{ results: SearchResult[] }>(`/api/memory/search?q=${encodeURIComponent(needle)}`, { signal: controller.signal })
+      memoryRequest<{ results: MemorySearchResult[] }>(`/api/memory/search?q=${encodeURIComponent(needle)}`, { signal: controller.signal })
         .then(data => { if (!controller.signal.aborted) setSearchResults(data.results); })
         .catch(error => { if (!controller.signal.aborted) setMessage({ kind: "error", text: error instanceof Error ? error.message : "Search failed." }); })
         .finally(() => { if (!controller.signal.aborted) setSearching(false); });
@@ -231,7 +210,7 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
         body: JSON.stringify({ action: "preview", selection: { summaryLine, expectedSummaryHash: document.hash, confirmedDurableIds: durableIds } }),
       });
       setForgetPlan(plan);
-      setConfirmedDurableIds(durableIds.length ? durableIds : plan.durableCandidates.length === 1 ? [plan.durableCandidates[0].id] : []);
+      setPendingDurableIds(null);
     } catch (error) {
       setForgetError(error instanceof Error ? error.message : "Could not preview this Forget plan.");
     } finally { setForgetLoading(false); }
@@ -239,6 +218,7 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
 
   async function previewProjectForget(directory: string) {
     if (dirty) return;
+    setPendingDurableIds(null);
     setForgetConfirmation("");
     setForgetDirectory(directory); setForgetOpen(true); setForgetPlan(null); setForgetLoading(true); setForgetError(null); setForgetResult(null); setForgetRecheck(null);
     try {
@@ -255,7 +235,7 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
   }
 
   async function applyForget() {
-    if (!forgetPlan?.actionable || dirty) return;
+    if (!forgetPlan?.actionable || dirty || forgetLoading || pendingDurableIds !== null) return;
     if ("kind" in forgetPlan && (forgetDirectory !== forgetPlan.directory || forgetConfirmation !== forgetPlan.directory)) return;
     setForgetLoading(true); setForgetError(null);
     let applied = false;
@@ -343,6 +323,9 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
         <div className="shrink-0 space-y-2"><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => { void previewProjectForget(""); }} disabled={dirty || loading}><Trash2 className="size-3.5" />Forget project…</Button><Button variant="outline" size="sm" onClick={loadCatalog} disabled={loading}><RefreshCw className={cn("size-3.5", loading && "animate-spin")} />Refresh analysis</Button></div>{dirty && <p className="text-[11px] text-amber-700 dark:text-amber-300">Save or discard editor changes before Project Forget.</p>}</div>
       </div>
 
+      {catalog.alternateRoot && <p className="rounded-lg border bg-muted/30 p-3 text-xs leading-5 [overflow-wrap:anywhere]">
+        Markdown search, edits and Forget cover only <code>{catalog.root}</code>. Another store exists at <code>{catalog.alternateRoot}</code>. To inspect it, set <code>CODEX_MEMORY_DIRECTORY</code> to that path and restart Explorer.
+      </p>}
       <p className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground"><span><b className="font-medium text-foreground">{formatNumber(catalog.totals.files)}</b> files</span><span>{formatBytes(catalog.totals.bytes)}</span><span>{formatNumber(catalog.totals.words)} words</span><span>{catalog.directories.length} directories</span></p>
 
       {message && <div role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm", message.kind === "success" ? "border-emerald-200 bg-emerald-50 dark:border-emerald-400/25 dark:bg-emerald-400/10 text-emerald-700 dark:text-emerald-300" : "border-destructive/25 bg-destructive/8 text-destructive")}><span className="flex min-w-0 items-start gap-2 break-words">{message.kind === "success" ? <CheckCircle2 className="size-4" /> : <AlertTriangle className="size-4" />}{message.text}</span><button onClick={() => setMessage(null)} aria-label="Dismiss message" className="grid size-6 shrink-0 place-items-center rounded-md hover:bg-background/50"><X className="size-4" /></button></div>}
@@ -374,7 +357,8 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
         plan={forgetPlan}
         result={forgetResult}
         recheck={forgetRecheck}
-        confirmedDurableIds={confirmedDurableIds}
+        selectedDurableIds={selectedDurableIds}
+        sourcesChanged={pendingDurableIds !== null}
         project={forgetDirectory === null ? undefined : {
           directory: forgetDirectory,
           confirmation: forgetConfirmation,
@@ -383,8 +367,8 @@ export function MemoryWorkspace({ initialPath, onDirtyChange, active = true }: {
           onPreview: () => { void previewProjectForget(forgetDirectory); },
         }}
         onOpenChange={setForgetOpen}
-        onConfirm={(id, confirmed) => setConfirmedDurableIds((ids) => confirmed ? [...new Set([...ids, id])] : ids.filter((item) => item !== id))}
-        onRefresh={() => { if (forgetPlan && !("kind" in forgetPlan)) void previewForget(forgetPlan.selection.summaryLine, confirmedDurableIds); }}
+        onConfirm={(id, confirmed) => setPendingDurableIds(confirmed ? [...selectedDurableIds, id] : selectedDurableIds.filter(item => item !== id))}
+        onRefresh={() => { if (forgetPlan && !("kind" in forgetPlan)) void previewForget(forgetPlan.selection.summaryLine, selectedDurableIds); }}
         onApply={() => { void applyForget(); }}
         onRecheck={() => { void recheckForget(); }}
       />

@@ -1,8 +1,10 @@
 import { SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
+import { sessionCalendar } from "./session-tree.ts";
 import { spawn } from "node:child_process";
-import { createReadStream, existsSync, lstatSync, openSync, closeSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, openSync, closeSync, readSync, realpathSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
+import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { createZstdDecompress } from "node:zlib";
 import { homedir } from "node:os";
@@ -15,6 +17,8 @@ export type SessionSummary = {
   path: string;
   filename: string;
   startedAt: number;
+  estimatedStart?: boolean;
+  incompleteMetadata?: boolean;
   modifiedAt: number;
   size: number;
   cwd: string;
@@ -37,6 +41,7 @@ export type SessionSearchResult = SessionSummary & {
 
 export type SessionCatalog = {
   root: string;
+  unreadable?: string[];
   indexedAt: number;
   sessions: SessionSummary[];
   totals: { sessions: number; bytes: number; projects: number; activeDays: number };
@@ -156,17 +161,6 @@ async function* sessionStream(path: string, signal?: AbortSignal) {
   }
 }
 
-function sessionPaths(root: string, directory = root): string[] {
-  if (!existsSync(directory)) return [];
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) return sessionPaths(root, path);
-    if (!entry.isFile() || !isSessionFile(entry.name)) return [];
-    if (entry.name.endsWith(".zst") && existsSync(path.slice(0, -4))) return [];
-    return [relative(root, path)];
-  });
-}
-
 async function* catalogPaths(root: string, signal?: AbortSignal, directory = root): AsyncGenerator<string> {
   signal?.throwIfAborted();
   if (!existsSync(directory)) return;
@@ -180,19 +174,30 @@ async function* catalogPaths(root: string, signal?: AbortSignal, directory = roo
   }
 }
 
-async function firstRecord(path: string, signal?: AbortSignal): Promise<JsonRecord | null> {
+async function sessionHeader(path: string, signal?: AbortSignal): Promise<JsonRecord | null> {
   const parts: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of sessionStream(path, signal)) {
-    const buffer = Buffer.from(chunk);
-    const newline = buffer.indexOf(10);
-    const part = buffer.subarray(0, Math.min(newline < 0 ? buffer.length : newline, 128 * 1024 - bytes));
-    parts.push(part);
+    const newline = chunk.indexOf(10);
+    const part = newline < 0 ? chunk : chunk.subarray(0, newline);
     bytes += part.length;
-    if (newline >= 0 || bytes >= 128 * 1024) break;
+    if (bytes > LINE_SIZE_LIMIT) return null;
+    parts.push(part);
+    if (newline >= 0) break;
   }
-  try { return JSON.parse(Buffer.concat(parts).toString("utf8")) as JsonRecord; }
+  let first: JsonRecord;
+  try { first = JSON.parse(Buffer.concat(parts, bytes).toString("utf8")); }
   catch { return null; }
+  if (!string(first?.type)) return null;
+  if (first.type === "session_meta") return first;
+
+  // Only fully checked legacy streams may rely on a filename. Later metadata
+  // could belong to an embedded parent, so it cannot establish ownership.
+  let ambiguous = false;
+  const scan = await scanJsonl(path, LINE_SIZE_LIMIT, record => {
+    if (!string(record?.type) || record.type === "session_meta") ambiguous = true;
+  }, { signal });
+  return ambiguous || scan.skippedLines || scan.scanLimitReached ? null : first;
 }
 
 function projectName(cwd: string) {
@@ -216,16 +221,20 @@ async function summary(root: string, path: string, signal?: AbortSignal): Promis
   const cached = summaryCache.get(absolutePath, revision);
   if (cached) return { ...cached, path };
   const file = statSync(absolutePath);
-  const record = await firstRecord(absolutePath, signal);
+  const record = await sessionHeader(absolutePath, signal);
   const payload = record?.type === "session_meta" ? object(record.payload) : {};
+  const id = string(payload.id) || string(payload.session_id);
+  const startedAt = timestamp(record?.timestamp, timestamp(payload.timestamp, NaN));
   const cwd = string(payload.cwd);
   const spawn = object(object(object(payload.source).subagent).thread_spawn);
   const parentThreadId = string(payload.parent_thread_id) || string(spawn.parent_thread_id);
   const result: SessionSummary = {
-    id: string(payload.id) || basename(sessionFileKey(path), ".jsonl"),
+    id: id || basename(sessionFileKey(path), ".jsonl"),
+    incompleteMetadata: !string(record?.type) || record?.type === "session_meta" && !id,
     path,
     filename: basename(path),
-    startedAt: timestamp(record?.timestamp ?? payload.timestamp, file.birthtimeMs || file.mtimeMs),
+    startedAt: Number.isFinite(startedAt) ? startedAt : file.birthtimeMs || file.mtimeMs,
+    estimatedStart: !id || !Number.isFinite(startedAt),
     modifiedAt: file.mtimeMs,
     size: file.size,
     cwd,
@@ -376,27 +385,32 @@ function sessionSearchMatch(rawLine: string, line: number, query: string): Sessi
       return { line, kind: "tool", excerpt: searchExcerpt(detail, query) };
     }
     if (recordType === "session_meta") {
-      const detail = [string(payload.id), string(payload.cwd), string(payload.source), string(payload.originator)].filter(Boolean).join(" · ");
+      const detail = [string(payload.id) || string(payload.session_id), string(payload.cwd), string(payload.source), string(payload.originator)].filter(Boolean).join(" · ");
       return { line, kind: "metadata", excerpt: searchExcerpt(detail, query) };
     }
   } catch {
-    // A bounded ripgrep excerpt may contain only part of a very large JSONL record.
+    // A bounded excerpt may contain only part of a very large JSONL record.
   }
   const readable = rawLine.replaceAll("\\n", " ").replaceAll('\\"', '"').replace(/[{}[\]]/g, " ");
   return { line, kind: "raw", excerpt: searchExcerpt(readable, query) };
 }
 
-async function compressedMatches(path: string, query: string, signal: AbortSignal) {
+async function streamMatches(path: string, query: string, signal: AbortSignal) {
   const matches: SessionSearchMatch[] = [], decoder = new StringDecoder("utf8");
   const needle = query.toLocaleLowerCase();
   let line = 1, tail = "", excerpt = "";
+  let record: string | null = "";
   const accept = (fragment: string, endOfLine: boolean) => {
-    const text = tail + fragment, index = text.toLocaleLowerCase().indexOf(needle);
-    if (!excerpt && index >= 0) excerpt = text.length <= 1024 ? text : text.slice(Math.max(0, index - 120), index + query.length + 160);
-    tail = text.slice(-(query.length + 120));
+    // Keep normal records intact for role detection. Oversized lines need only the matching excerpt.
+    if (record !== null) record = record.length + fragment.length <= LINE_SIZE_LIMIT ? record + fragment : null;
+    if (!excerpt) {
+      const text = tail + fragment, index = text.toLocaleLowerCase().indexOf(needle);
+      if (index >= 0) excerpt = text.slice(Math.max(0, index - 120), index + query.length + 160);
+      tail = text.slice(-(query.length + 120));
+    }
     if (endOfLine) {
-      if (excerpt) matches.push(sessionSearchMatch(excerpt, line, query));
-      line++; tail = ""; excerpt = "";
+      if (excerpt) matches.push(sessionSearchMatch(record ?? excerpt, line, query));
+      line++; tail = ""; excerpt = ""; record = "";
     }
   };
   for await (const chunk of sessionStream(path, signal)) {
@@ -410,66 +424,42 @@ async function compressedMatches(path: string, query: string, signal: AbortSigna
   return matches;
 }
 
-function ripgrepMatches(root: string, query: string): Promise<Map<string, SessionSearchMatch[]>> {
+// rg --json emits entire matching lines, including multi-megabyte tool output.
+// Ask only for paths and use the same bounded excerpt reader for both formats.
+function matchingPlainFiles(root: string, query: string, signal: AbortSignal, onUnreadable?: (path: string) => void): Promise<string[]> {
   return new Promise((resolvePromise, reject) => {
-    const escaped = query.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-    const pattern = `.{0,120}${escaped}.{0,160}`;
-    const process = spawn("rg", ["--json", "--ignore-case", "--only-matching", "--max-count", "3", "--sortr", "path", "--glob", "*.jsonl", "--", pattern, root], {
-      stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn("rg", ["--files-with-matches", "--null", "--fixed-strings", "--ignore-case", "--sortr", "path", "--glob", "*.jsonl", "--", query, root], {
+      stdio: ["ignore", "pipe", "pipe"], signal,
     });
-    const results = new Map<string, SessionSearchMatch[]>();
-    let stdout = "";
-    let stderr = "";
-    let stoppedEarly = false;
-
-    const accept = (line: string) => {
-      if (!line) return;
-      try {
-        const message = JSON.parse(line) as {
-          type?: string;
-          data?: { path?: { text?: string }; lines?: { text?: string }; line_number?: number };
-        };
-        if (message.type !== "match") return;
-        const path = message.data?.path?.text;
-        const rawLine = message.data?.lines?.text;
-        const lineNumber = message.data?.line_number;
-        if (!path || !rawLine || !lineNumber) return;
-        if (!results.has(path) && results.size >= 100) {
-          stoppedEarly = true;
-          process.kill("SIGTERM");
-          return;
-        }
-        const matches = results.get(path) ?? [];
-        if (matches.length < 3) matches.push(sessionSearchMatch(rawLine.trim(), lineNumber, query));
-        results.set(path, matches);
-      } catch {
-        // Ignore malformed diagnostic lines; valid match records remain usable.
+    const paths: string[] = [];
+    let pending = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      const files = (pending + chunk).split("\0");
+      pending = files.pop() ?? "";
+      for (const file of files) {
+        if (paths.length >= 100) break;
+        paths.push(relative(root, file));
       }
-    };
-
-    const timeout = setTimeout(() => {
-      process.kill("SIGTERM");
-      reject(new SessionSearchError("Session search exceeded 20 seconds. Try a more specific phrase."));
-    }, SEARCH_TIMEOUT_MS);
-    process.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-      const lines = stdout.split(/\r?\n/);
-      stdout = lines.pop() ?? "";
-      lines.forEach(accept);
+      if (paths.length === 100) child.kill();
     });
-    process.stderr.on("data", (chunk) => { if (stderr.length < 20_000) stderr += chunk.toString(); });
-    process.on("error", (error) => {
-      clearTimeout(timeout);
+    // rg exits with 2 for individual read failures even when it found valid matches.
+    const unreadable = new Set<string>();
+    createInterface({ input: child.stderr }).on("line", line => {
+      const file = line.match(/^rg: (.+\.jsonl): /)?.[1];
+      if (file?.startsWith(root + sep)) unreadable.add(relative(root, file));
+      else if (stderr.length < 20_000) stderr += line + "\n";
+    });
+    child.on("error", error => {
       const message = (error as NodeJS.ErrnoException).code === "ENOENT"
         ? "Session search requires ripgrep (`rg`) on PATH."
         : error.message;
       reject(new SessionSearchError(message));
     });
-    process.on("close", (code) => {
-      clearTimeout(timeout);
-      accept(stdout);
-      if (code === 0 || code === 1 || stoppedEarly) resolvePromise(results);
-      else reject(new SessionSearchError(stderr.trim() || `Session search exited with code ${code}.`));
+    child.on("close", code => {
+      if (code === 0 || code === 1 || paths.length === 100 || (code === 2 && unreadable.size > 0 && !stderr)) {
+        for (const path of unreadable) onUnreadable?.(path);
+        resolvePromise(paths);
+      } else reject(new SessionSearchError(stderr.trim() || `Session search exited with code ${code}.`));
     });
   });
 }
@@ -482,21 +472,24 @@ export class SessionRepository {
   readonly root: string;
 
   constructor(root = codexSessionsRoot()) {
-    this.root = resolve(root);
+    this.root = resolve(/* turbopackIgnore: true */ root);
   }
 
-  async catalog(options: { refresh?: boolean; signal?: AbortSignal } = {}): Promise<SessionCatalog> {
+  async catalog(options: { refresh?: boolean; signal?: AbortSignal; allowPartial?: boolean } = {}): Promise<SessionCatalog> {
     options.signal?.throwIfAborted();
     const cached = sessionCatalogCache.get(this.root);
     if (cached && !options.refresh) return cached;
 
     const paths: string[] = [];
     const sessions: SessionSummary[] = [];
+    const unreadable: string[] = [];
     const readBatch = async () => {
       const results = await Promise.allSettled(paths.map(path => summary(this.root, path, options.signal)));
-      for (const result of results) {
-        if (result.status === "rejected") throw result.reason;
-        sessions.push(result.value);
+      options.signal?.throwIfAborted();
+      for (const [index, result] of results.entries()) {
+        if (result.status === "fulfilled") sessions.push(result.value);
+        else if (options.allowPartial) unreadable.push(paths[index]);
+        else throw result.reason;
       }
       paths.length = 0;
     };
@@ -509,59 +502,68 @@ export class SessionRepository {
     summaryCache.prune(this.root, new Set(sessions.map(session => join(this.root, session.path))));
     sessions.sort((left, right) => right.startedAt - left.startedAt || left.path.localeCompare(right.path));
     const projects = new Map<string, { sessions: number; bytes: number }>();
-    const months = new Map<string, { sessions: number; bytes: number }>();
+    const { months, activeDays } = sessionCalendar(sessions);
     sessions.forEach((session) => {
       const project = projects.get(session.project) ?? { sessions: 0, bytes: 0 };
       project.sessions += 1; project.bytes += session.size; projects.set(session.project, project);
-      const monthName = new Date(session.startedAt).toISOString().slice(0, 7);
-      const month = months.get(monthName) ?? { sessions: 0, bytes: 0 };
-      month.sessions += 1; month.bytes += session.size; months.set(monthName, month);
     });
     const catalog = {
       root: this.root,
+      unreadable,
       indexedAt: Date.now(),
       sessions,
       totals: {
         sessions: sessions.length,
         bytes: sessions.reduce((total, session) => total + session.size, 0),
         projects: projects.size,
-        activeDays: new Set(sessions.map((session) => new Date(session.startedAt).toISOString().slice(0, 10))).size,
+        activeDays,
       },
-      months: [...months.entries()]
-        .map(([month, values]) => ({ month, ...values }))
-        .sort((left, right) => right.month.localeCompare(left.month)),
+      months,
       topProjects: [...projects.entries()]
         .map(([project, values]) => ({ project, ...values }))
         .sort((left, right) => right.sessions - left.sessions || right.bytes - left.bytes || left.project.localeCompare(right.project))
         .slice(0, 20),
     };
     options.signal?.throwIfAborted();
-    sessionCatalogCache.set(this.root, catalog);
+    if (!unreadable.length) sessionCatalogCache.set(this.root, catalog);
+    else sessionCatalogCache.delete(this.root);
     return catalog;
   }
 
-  async search(query: string): Promise<SessionSearchResult[]> {
+  async search(query: string, options: { signal?: AbortSignal; onUnreadable?: (path: string) => void } = {}): Promise<SessionSearchResult[]> {
+    options.signal?.throwIfAborted();
     const needle = query.trim();
-    if (!needle) return [];
-    const signal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-    const matches = await ripgrepMatches(this.root, needle);
+    if (!needle || !existsSync(this.root)) return [];
+    const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const results: SessionSearchResult[] = [];
+    const priority = { user: 0, assistant: 1, tool: 2, metadata: 3, raw: 4 };
     try {
-      let compressedCount = 0;
-      for (const path of sessionPaths(this.root).filter(p => p.endsWith(".zst")).sort().reverse()) {
-        const selected = await compressedMatches(join(this.root, path), needle, signal);
-        if (selected.length) { matches.set(join(this.root, path), selected); compressedCount++; }
-        if (compressedCount >= 100) break;
+      const plain = await matchingPlainFiles(this.root, needle, signal, options.onUnreadable);
+      const compressed: string[] = [];
+      for await (const path of catalogPaths(this.root, signal)) {
+        if (path.endsWith(".zst")) compressed.push(path);
       }
+      let compressedHits = 0;
+      for (const path of [...plain, ...compressed.sort().reverse()]) {
+        signal.throwIfAborted();
+        try {
+          const matches = await streamMatches(this.resolveSessionPath(path), needle, signal);
+          if (!matches.length) continue;
+          matches.sort((a, b) => priority[a.kind] - priority[b.kind] || a.line - b.line);
+          results.push({ ...await summary(this.root, path, signal), matches });
+          if (path.endsWith(".zst") && ++compressedHits === 100) break;
+        } catch {
+          signal.throwIfAborted();
+          options.onUnreadable?.(path);
+        }
+      }
+      signal.throwIfAborted();
     } catch (error) {
-      if (signal.aborted) throw new SessionSearchError("Session search exceeded 20 seconds. Try a more specific phrase.");
+      options.signal?.throwIfAborted();
+      if (timeout.aborted) throw new SessionSearchError("Session search exceeded 20 seconds. Try a more specific phrase.");
       throw error;
     }
-    const priority: Record<SessionSearchMatch["kind"], number> = { user: 0, assistant: 1, tool: 2, metadata: 3, raw: 4 };
-    const results: SessionSearchResult[] = [];
-    for (const [absolutePath, context] of matches) results.push({
-      ...await summary(this.root, relative(this.root, absolutePath)),
-      matches: context.sort((left, right) => priority[left.kind] - priority[right.kind] || left.line - right.line),
-    });
     return results.sort((left, right) => right.startedAt - left.startedAt || left.path.localeCompare(right.path)).slice(0, 100);
   }
 
@@ -633,8 +635,8 @@ export class SessionRepository {
       text: buffer.subarray(local, local + bytes).toString("utf8") };
   }
 
-  async read(path: string): Promise<SessionDetail> {
-    return this.inspect(path, DETAIL_SCAN_LIMIT, ENTRY_LIMIT);
+  async read(path: string, signal?: AbortSignal): Promise<SessionDetail> {
+    return this.inspect(path, DETAIL_SCAN_LIMIT, ENTRY_LIMIT, undefined, signal);
   }
 
   async scanFull(path: string, onUpdate?: (update: SessionScanUpdate) => void, signal?: AbortSignal): Promise<SessionDetail> {
@@ -649,7 +651,7 @@ export class SessionRepository {
     signal?: AbortSignal,
   ): Promise<SessionDetail> {
     const absolutePath = this.resolveSessionPath(path);
-    const base = await summary(this.root, relative(this.root, absolutePath));
+    const base = await summary(this.root, relative(this.root, absolutePath), signal);
     const entries: SessionEntry[] = [];
     const eventTypes = new Map<string, number>();
     let model = "unknown";
