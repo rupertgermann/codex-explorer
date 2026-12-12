@@ -10,7 +10,7 @@ import { deserialize, serialize } from "node:v8";
 import { zstdCompressSync } from "node:zlib";
 import { pruneUsageTelemetry, scanUsageTelemetry } from "../lib/usage-telemetry.ts";
 import { EVIDENCE_BUDGET, readUsageEvidence, writeUsageEvidence } from "../lib/usage-evidence-cache.ts";
-import { sessionFileRevision } from "../lib/session-file-cache.ts";
+import { matchesDiskRevision, sessionFileRevision } from "../lib/session-file-cache.ts";
 
 const epoch = 1_788_220_800;
 const row = (t, type, payload) => JSON.stringify({ timestamp: new Date((epoch + t) * 1000).toISOString(), type, payload });
@@ -89,6 +89,19 @@ test("disk evidence survives fresh processes, source revisions, compressed repla
     fs.rmSync(path + ".zst");
     assert.equal(fresh(home, [active], cache).data.events.length, 0);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("disk evidence survives a renumbered macOS device only with precise matching file metadata", () => {
+  const revision = "12:345:678:1770000000123456789:1770000000987654321";
+  const fields = revision.split(":").map(BigInt);
+  fields[0]++;
+  assert.ok(matchesDiskRevision(revision, fields.join(":"), "darwin"));
+  assert.ok(!matchesDiskRevision(revision, fields.join(":"), "linux"));
+  assert.ok(!matchesDiskRevision("12:345:678:1000000000:2000000000", "13:345:678:1000000000:2000000000", "darwin"));
+  assert.ok(!matchesDiskRevision("12:0:678:123456789:234567891", "13:0:678:123456789:234567891", "darwin"));
+  for (let i = 1; i < fields.length; i++) {
+    assert.ok(!matchesDiskRevision(revision, fields.with(i, fields[i] + 1n).join(":"), "darwin"));
+  }
 });
 
 test("corrupt and invalid entries fall back completely, and unwritable cache does not fail valid scans", async () => {

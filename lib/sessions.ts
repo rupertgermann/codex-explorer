@@ -115,7 +115,7 @@ const ENTRY_TEXT_LIMIT = 100_000;
 const SEARCH_TIMEOUT_MS = 20_000;
 const PROGRESS_INTERVAL = 4 * 1024 * 1024;
 const sessionCatalogCache = new Map<string, SessionCatalog>();
-const summaryCache = new SessionFileCache<SessionSummary>(8 * 1024 * 1024);
+const summaryCache = new SessionFileCache<SessionSummary>(8 * 1024 * 1024, "scan-resistant");
 
 export class SessionPathError extends Error {
   constructor(message = "The requested JSONL file is outside the sessions directory.") {
@@ -475,7 +475,7 @@ export class SessionRepository {
     this.root = resolve(/* turbopackIgnore: true */ root);
   }
 
-  async catalog(options: { refresh?: boolean; signal?: AbortSignal; allowPartial?: boolean } = {}): Promise<SessionCatalog> {
+  async catalog(options: { refresh?: boolean; signal?: AbortSignal; allowPartial?: boolean; onBatch?: (count: number) => void } = {}): Promise<SessionCatalog> {
     options.signal?.throwIfAborted();
     const cached = sessionCatalogCache.get(this.root);
     if (cached && !options.refresh) return cached;
@@ -491,6 +491,7 @@ export class SessionRepository {
         else if (options.allowPartial) unreadable.push(paths[index]);
         else throw result.reason;
       }
+      if (paths.length) options.onBatch?.(paths.length);
       paths.length = 0;
     };
     for await (const path of catalogPaths(this.root, options.signal)) {

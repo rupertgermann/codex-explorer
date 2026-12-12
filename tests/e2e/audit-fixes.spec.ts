@@ -26,24 +26,26 @@ test("real table, row details, query and CSV retain unsafe SQLite integers", asy
   for (const value of ["9007199254740993", "-9007199254740993", "-9223372036854775808"]) expect(csv).toContain(`"${value}"`);
 });
 
-test("real Usage report regenerates, filters and restores equivalent fixture totals", async ({ page }) => {
+test("real Usage report regenerates for a changed period, filters and restores the new totals", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Usage report", exact: true }).click();
   await page.getByLabel("Report from", { exact: true }).fill("2026-09-04T00:00");
-  await page.getByLabel("Report to", { exact: true }).fill("2026-09-05T00:00");
-  for (let iteration = 0; iteration < 2; iteration++) {
-    await page.getByRole("button", { name: /^(Generate|Regenerate) report$/ }).click();
-    await expect(page.getByTestId("usage-total")).toHaveText("150");
-    await page.getByRole("combobox", { name: "Model", exact: true }).selectOption("fixture-fast");
-    await expect(page.getByTestId("usage-total")).toHaveText("100");
-    await page.getByRole("combobox", { name: "Model", exact: true }).selectOption("");
-    await page.getByRole("combobox", { name: "Effort", exact: true }).selectOption("low");
-    await expect(page.getByTestId("usage-total")).toHaveText("50");
-    await page.getByRole("combobox", { name: "Effort", exact: true }).selectOption("");
-    await page.getByRole("combobox", { name: "Speed", exact: true }).selectOption("fast");
-    await expect(page.getByTestId("usage-total")).toHaveText("100");
-    await page.getByRole("combobox", { name: "Speed", exact: true }).selectOption("");
-  }
+  const to = page.getByLabel("Report to", { exact: true });
+  await to.fill("2026-09-04T00:01");
+  await page.getByRole("button", { name: /^(Generate|Regenerate) report$/ }).click();
+  await expect(page.getByTestId("usage-total")).toHaveText("100");
+  await to.fill("2026-09-05T00:00");
+  await page.getByRole("button", { name: "Regenerate report", exact: true }).click();
+  await expect(page.getByTestId("usage-total")).toHaveText("150");
+  await page.getByRole("combobox", { name: "Model", exact: true }).selectOption("fixture-fast");
+  await expect(page.getByTestId("usage-total")).toHaveText("100");
+  await page.getByRole("combobox", { name: "Model", exact: true }).selectOption("");
+  await page.getByRole("combobox", { name: "Effort", exact: true }).selectOption("low");
+  await expect(page.getByTestId("usage-total")).toHaveText("50");
+  await page.getByRole("combobox", { name: "Effort", exact: true }).selectOption("");
+  await page.getByRole("combobox", { name: "Speed", exact: true }).selectOption("fast");
+  await expect(page.getByTestId("usage-total")).toHaveText("100");
+  await page.getByRole("combobox", { name: "Speed", exact: true }).selectOption("");
   await page.reload();
   await page.getByRole("button", { name: "Usage report", exact: true }).click();
   await expect(page.getByTestId("usage-total")).toHaveText("150");
