@@ -34,7 +34,9 @@ Bei genau einem eindeutigen Treffer wird die dauerhafte Quelle automatisch best�
 
 Jede Änderung an der Auswahl sperrt **Apply Forget plan**, bis du den Plan mit **Update plan** neu berechnet hast. Zwei unterschiedliche Pfade gelten auch bei gleichem Begleittext als unterschiedliche Quellen. Wenn die Auswahl eine ganze Task Group umfasst, siehst du deren vollständigen Inhalt in der Vorschau. Bleibt ein anderer angebotener Eintrag derselben Gruppe abgewählt, beschränkt Explorer die Änderung dort auf die bestätigten Abschnitte.
 
-Explorer erhält vollständige Rollout-Dateien und Raw-Threads, auf die verbleibende Inhalte verweisen. Steckt die zu löschende Memory noch in einer solchen gemeinsamen Quelle, blockiert die Vorschau die Ausführung. **Close** beendet die Vorschau ohne Änderungen.
+Beide Forget-Varianten erhalten Rollout-Zusammenfassungen, Raw-Threads und Ad-hoc-Notizen, auf die verbleibende Inhalte verweisen. Das gilt auch für indirekte Verweise. Verlinkt etwa eine verbleibende Notiz einen Rollout, der auf einen Raw-Thread verweist, bleiben beide Quellen vollständig erhalten. Unter **Retained shared Memories** siehst du die geschützten Abschnitte und den Grund dafür.
+
+Enthält eine geschützte Quelle die zu löschende Memory, nennt die Vorschau den Verweis und sperrt **Apply Forget plan**. Auch eine bestätigte Quellenauswahl hebt diese Sperre nicht auf. **Close** beendet die Vorschau ohne Änderungen.
 
 Die Zuordnung läuft vollständig lokal und regelbasiert. Es wird kein externes Modell aufgerufen und keine freie semantische Entscheidung an eine KI delegiert.
 
@@ -42,7 +44,9 @@ Die Zuordnung läuft vollständig lokal und regelbasiert. Es wird kein externes 
 
 Öffne **Markdown memory** und klicke oben auf **Forget project…**. Im Feld **Project directory** kannst du ein bekanntes Verzeichnis auswählen oder einen absoluten Pfad eingeben. **Preview project** erstellt die Vorschau; **Refresh preview** berechnet sie erneut und **Cancel** schließt sie. Ungespeicherte Editor-Änderungen sperren den Einstieg.
 
-Die Vorschau umfasst das ausgewählte Verzeichnis und seine echten Unterverzeichnisse: `/work/app` schließt `/work/app/packages/ui` ein, aber nicht `/work/application`. Projektbelege stammen ausschließlich aus `applies_to: cwd=…` der dauerhaften Task Groups und `session_meta` der aktiven oder archivierten Sessions. Freie Pfadnennungen sind keine Projektzuordnung.
+Die Vorschau umfasst das ausgewählte Verzeichnis und seine Unterverzeichnisse. Zu `/work/app` gehört also `/work/app/packages/ui`, während `/work/application` außen vor bleibt. Explorer bestimmt die Zuordnung anhand von `applies_to: cwd=…` in dauerhaften Task Groups und `session_meta` in aktiven oder archivierten Sessions. Ein bloßer Verweis begründet keine Projektzuordnung.
+
+Bei Sessions, die im Zielverzeichnis begonnen haben, prüft Explorer zusätzlich die in `turn_context` protokollierten Arbeitsverzeichnisse. Ein Wechsel aus dem Zielverzeichnis heraus oder eine unvollständige Prüfung blockiert die Ausführung. Ist dieselbe Memory unabhängig in zwei Projekten dokumentiert, darf Explorer den Eintrag des gewählten Projekts entfernen. Der andere Eintrag und die gemeinsam genutzte Zusammenfassung bleiben erhalten.
 
 Angezeigt werden die exakten betroffenen Markdown-Abschnitte mit Zeilenbereichen, Quelldateien, vollständige passende `stage1_outputs`-Zeilen, gemeinsam genutzte Memories, die bleiben, sowie die Zahl unverändert bleibender Sessions. Ein Summary-Eintrag bleibt erhalten, solange eine dauerhafte Quelle außerhalb des gewählten Verzeichnisses besteht. Nur ähnliche Texte, fehlende Quellen oder widersprüchliche Projektbelege erzeugen einen ausdrücklichen Blocker. Ungültige Pfade, das Wurzelverzeichnis, leere Treffer und Ziele über alle projektbezogenen Task Groups sind gesperrt. Gibt es keine solchen Gruppen, darf ein Projekt auch nicht alle aktiven Datenbankzeilen umfassen. Ungeklärte Sitzungsmetadaten blockieren sowohl die Projektlöschung als auch die Bereinigung verwaister Dateien.
 
@@ -52,7 +56,7 @@ Vorschau, Aktualisierung und Abbruch verändern keinen lokalen Speicher. Für **
 
 Projekt-Apply prüft den vollständigen Plan nach dem externen Backup erneut. Alle ursprünglichen betroffenen Dateien und vollständigen Datenbankzeilen sind im Backup mit überprüfter Revision dokumentiert. Die aktive SQLite-Datenbank bleibt während der Anwendung für andere Schreibzugriffe gesperrt. Nur passende `stage1_outputs` werden gelöscht. Zusätzliche Änderungen durch Trigger oder Fremdschlüssel lösen einen Rollback aus. Scheduler-Jobs, Session-JSONL und Entwicklungs- oder Snapshot-Datenbanken bleiben erhalten.
 
-Leere Quelldateien werden nur entfernt, wenn keine externe Memory-Referenz bestehen bleibt. Summary, `MEMORY.md` und `raw_memories.md` werden nie gelöscht. Gemeinsam genutzte Memories und nicht betroffene Inhalte bleiben erhalten. Ein konsolidierter Tombstone benennt das vergessene Projekt.
+Explorer leert oder entfernt keine weiterhin referenzierten Quelldateien. Summary, `MEMORY.md` und `raw_memories.md` werden nie gelöscht. Ein konsolidierter Tombstone benennt das vergessene Projekt.
 
 Die abschließende Prüfung kontrolliert Dateiinhalte und positive Projekt-Memory in beiden Speichern. Erst danach wird die Datenbanktransaktion abgeschlossen. Bei einem Laufzeitfehler werden Dateiänderungen aus dem geprüften Backup wiederhergestellt und Datenbankänderungen zurückgerollt. Das Ergebnis zeigt geänderte Dateien, die Anzahl entfernter Datenbankzeilen, den Tombstone, den Prüfstatus und den Backup-Pfad. Ein harter Prozess- oder Systemabbruch kann eine manuelle Wiederherstellung aus diesem Backup erfordern; automatische Absturz-Reparatur ist nicht enthalten.
 
@@ -94,7 +98,7 @@ Dieser Eintrag ist keine weiterhin gültige positive Memory. Seine Bestandteile 
 - Der SHA-256-Fingerprint identifiziert genau diese Memory und verhindert doppelte Tombstones.
 - `memory:` dokumentiert, auf welche Information sich die Löschabsicht bezieht.
 
-Existiert bereits eine verknüpfte Ad-hoc-Note, entfernt die App daraus die positive Memory und übernimmt diese Note als Tombstone-Datei; nicht zugehöriger Inhalt bleibt erhalten. Andernfalls erzeugt sie genau eine neue Datei unter `extensions/ad_hoc/notes/`.
+Eine verknüpfte Ad-hoc-Notiz kann nach Entfernung der Memory den Tombstone aufnehmen. Andere Inhalte bleiben erhalten. Ist die Notiz geschützt oder fehlt eine geeignete Notiz, legt Explorer genau eine separate Datei unter `extensions/ad_hoc/notes/` an. Ein blockierter Plan schreibt keinen Tombstone.
 
 Der manuelle Recheck ignoriert den Tombstone selbst, weil dessen Text nur die Löschabsicht dokumentiert. Er sucht weiterhin nach positiven Kopien derselben oder einer ausreichend ähnlichen Memory.
 
