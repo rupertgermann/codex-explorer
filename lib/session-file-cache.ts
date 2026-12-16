@@ -1,8 +1,11 @@
-import { statSync } from "node:fs";
+import { statSync, type BigIntStats } from "node:fs";
 import { sep } from "node:path";
 
 export function sessionFileRevision(path: string) {
-  const file = statSync(path, { bigint: true });
+  return revisionFromStat(statSync(path, { bigint: true }));
+}
+
+export function revisionFromStat(file: BigIntStats) {
   return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":");
 }
 

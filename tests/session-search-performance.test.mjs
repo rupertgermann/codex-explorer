@@ -117,3 +117,49 @@ test("three early hits do not certify an unreadable compressed tail for later qu
   assert.equal((await repository.search("other", options)).length, 100);
   assert.deepEqual(unreadable, ["old.jsonl.zst"]);
 });
+
+test("complete compressed scans skip repeats, refinements and unseen misses while still verifying possible hits", async t => {
+  const { repository, opens, write } = archive(t);
+  write("one.jsonl.zst", 1, "abc bcd cde def efg");
+  write("two.jsonl.zst", 2, "abcdefg quartz");
+  // Every trigram of the query and its refinement occurs in one, but neither phrase does.
+  const cold = await repository.search("abcdef");
+  assert.deepEqual(cold.map(r => r.path), ["two.jsonl.zst"]);
+  for (const query of ["ABCDEF", "abcdefg", "quartz"]) {
+    opens.length = 0;
+    assert.deepEqual((await repository.search(query)).map(r => r.path), ["two.jsonl.zst"]);
+    assert.deepEqual(opens, ["two.jsonl.zst"]);
+  }
+  write("one.jsonl.zst", 5, "abcdefg quartz");
+  assert.deepEqual((await repository.search("abcdefg")).map(r => r.path), ["one.jsonl.zst", "two.jsonl.zst"]);
+});
+
+test("a hit beyond the excerpt limit is indexed even in the same decoded chunk", async t => {
+  const { repository, root } = archive(t);
+  const header = JSON.stringify({ type: "session_meta", payload: { id: "tail" } });
+  fs.writeFileSync(join(root, "tail.jsonl.zst"), zstdCompressSync(header + "\n" + "first\n".repeat(3) + "fourth needle\n"));
+  assert.equal((await repository.search("first"))[0].matches.length, 3);
+  assert.equal((await repository.search("fourth"))[0].matches[0].line, 5);
+});
+
+test("a skipped excerpt is not a negative match, and a partial scan cannot rule out a later hit", async t => {
+  const { repository, root, write } = archive(t);
+  for (let i = 1; i <= 100; i++) write(i + ".jsonl.zst", i, "needle");
+  write("old.jsonl.zst", 0, "needle special");
+  const header = JSON.stringify({ type: "session_meta", timestamp: "2025-01-01", payload: { id: "tail" } });
+  fs.writeFileSync(join(root, "tail.jsonl.zst"), zstdCompressSync(header + "\n" + "needle\n".repeat(3) + "x".repeat(64000) + "late marker\n"));
+  assert.equal((await repository.search("needle")).length, 100);
+  assert.deepEqual((await repository.search("needle special")).map(r => r.path), ["old.jsonl.zst"]);
+  assert.deepEqual((await repository.search("late marker")).map(r => r.path), ["tail.jsonl.zst"]);
+});
+
+test("trigram checks respect Unicode case mapping, UTF-8 boundaries and cross-chunk hits", async t => {
+  const { repository, root } = archive(t);
+  const header = JSON.stringify({ type: "session_meta", payload: { id: "boundary" } }) + "\n";
+  const data = (header.padEnd(16382, "x") + "ABCD ").padEnd(32767, "x") + "Kelvin café 東京 ";
+  fs.writeFileSync(join(root, "boundary.jsonl.zst"), zstdCompressSync(data));
+  assert.deepEqual(await repository.search("absent"), []);
+  for (const query of ["abcd", "kelvin", "CAFÉ", "東京"]) {
+    assert.deepEqual((await repository.search(query)).map(r => r.path), ["boundary.jsonl.zst"]);
+  }
+});
