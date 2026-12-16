@@ -46,6 +46,8 @@ test("a warm search reads excerpts only for winners and re-ranks changed headers
 test("failed and empty leading excerpts are backfilled, and only the failure is reported", async t => {
   const { root, repository, opens, write } = archive(t);
   for (let i = 0; i <= 101; i++) write(i + ".jsonl", i);
+  const blank = { type: "session_meta", timestamp: "2027-01-01", payload: { note: "needle" } };
+  fs.writeFileSync(join(root, "blank.jsonl"), JSON.stringify(blank) + "\n");
   const empty = join(root, "no-match.txt");
   fs.writeFileSync(empty, "no longer matches");
   await repository.catalog();
@@ -101,7 +103,8 @@ test("three early hits do not certify an unreadable compressed tail for later qu
   const { root, repository, write } = archive(t);
   for (let i = 1; i <= 100; i++) write(i + ".jsonl.zst", i, "needle and other");
   const header = JSON.stringify({ type: "session_meta", timestamp: "2025-01-01", payload: { id: "old" } });
-  const data = header + "\n" + '{"type":"event_msg","message":"needle"}\n'.repeat(3) + "x".repeat(512 * 1024);
+  // The decoder emits one 16 KiB chunk with all hits, then fails on the checksum.
+  const data = header + "\n" + '{"type":"event_msg","message":"needle"}\n'.repeat(3) + "x".repeat(24 * 1024);
   const compressed = zstdCompressSync(data, { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
   compressed[compressed.length - 1] ^= 1;
   fs.writeFileSync(join(root, "old.jsonl.zst"), compressed);
