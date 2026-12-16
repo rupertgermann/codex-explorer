@@ -18,7 +18,7 @@ test("selects, refreshes and cancels Project Forget while protecting unsaved edi
   await directory.fill("/work/app");
   await dialog.getByRole("button", { name: "Preview project" }).click();
   await expect(dialog.getByText("Matching stage1_outputs (2)")).toBeVisible();
-  await expect(dialog.getByText("Retained shared Memories (1)")).toBeVisible();
+  await expect(dialog.getByText("Retained Memories and evidence (1)")).toBeVisible();
   await expect(dialog.getByText(/2 matching sessions stay untouched/)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Apply Forget plan" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Refresh preview" }).click();

@@ -198,24 +198,83 @@ test("Project Apply requires exact confirmation and rejects stale file and row r
   }
 });
 
-test("a surviving relative link blocks both Forget workflows when the rollout contains the selected Memory", async () => {
-  const source = fixture();
-  fs.appendFileSync(join(source.root, "rollout_summaries/neighbor.md"), "\nSee [evidence](app.md).\n");
-  const before = projectBytes(source.home);
+for (const [link, prefix] of [["app.md", "- "], ["app.md", "* "], ["app\\.md", "- "], ["app&#46;md", ""], ["blockquote", "- "]]) {
+  test(`a surviving link to ${link} blocks both workflows for protected text starting with "${prefix}"`, async () => {
+    const source = fixture();
+    fs.appendFileSync(join(source.root, "rollout_summaries/neighbor.md"), link === "blockquote"
+      ? "\n> [background][src]\n>\n> [src]: app.md\n" : `\nSee [evidence](${link}).\n`);
+    const app = join(source.root, "rollout_summaries/app.md");
+    writeFileSync(app, readFileSync(app, "utf8").replace("- Keep", prefix + "Keep"));
+    const before = projectBytes(source.home);
+    const summary = readFileSync(join(source.root, "memory_summary.md"), "utf8");
+    const selection = { summaryLine: summary.split("\n").findIndex(line => line.includes("Keep project routing")) + 1, expectedSummaryHash: memoryHash(summary) };
+    const individual = await forgetRequest(source, { action: "preview", selection });
+    assert.equal(individual.status, 200);
+    for (const plan of [await individual.json(), await preview(source)]) {
+      assert.equal(plan.actionable, false);
+      assert.match(plan.reason, /neighbor\.md/);
+      assert.match(plan.reason, /app\.md/);
+      assert.ok(plan.retainedShared.some(section => section.path === "rollout_summaries/app.md"));
+      assert.ok(!plan.sections.some(section => section.path === "rollout_summaries/app.md"));
+      const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
+      assert.equal(response.status, 400);
+      assert.deepEqual(projectBytes(source.home), before);
+    }
+  });
+}
+
+for (const link of ["#thread-app", "raw_memories.md#thread-app"]) test(`a raw link to ${link} preserves only its target during Apply`, async () => {
+  const source = fixture(), path = join(source.root, "raw_memories.md");
+  fs.appendFileSync(path, `See [app](${link}).\n`);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 200);
+  assert.doesNotMatch(readFileSync(path, "utf8"), /## Thread `app-ui`/);
+  assert.match(readFileSync(path, "utf8"), /## Thread `app`\n\n- Raw details for app\./);
+});
+
+test("a linked note can block either plan even when the exact text is outside a generated bullet", async () => {
+  const source = fixture(), path = "extensions/ad_hoc/notes/routing.md";
+  writeFileSync(join(source.root, path), "* Keep project routing deterministic.\n");
+  writeFileSync(join(source.root, "index.md"), `[note](${path})\n`);
   const summary = readFileSync(join(source.root, "memory_summary.md"), "utf8");
   const selection = { summaryLine: summary.split("\n").findIndex(line => line.includes("Keep project routing")) + 1, expectedSummaryHash: memoryHash(summary) };
-  const individual = await forgetRequest(source, { action: "preview", selection });
-  assert.equal(individual.status, 200);
-  for (const plan of [await individual.json(), await preview(source)]) {
+  const response = await forgetRequest(source, { action: "preview", selection });
+  for (const plan of [await response.json(), await preview(source)]) {
     assert.equal(plan.actionable, false);
-    assert.match(plan.reason, /neighbor\.md/);
-    assert.match(plan.reason, /app\.md/);
-    assert.ok(plan.retainedShared.some(section => section.path === "rollout_summaries/app.md"));
-    assert.ok(!plan.sections.some(section => section.path === "rollout_summaries/app.md"));
-    const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
-    assert.equal(response.status, 400);
-    assert.deepEqual(projectBytes(source.home), before);
+    assert.match(plan.reason, /routing\.md.*index\.md/);
   }
+});
+
+test("a conflicting outside owner blocks preview even when the selected group also lists the session", async () => {
+  const source = fixture();
+  fs.appendFileSync(join(source.root, "MEMORY.md"), "- rollout_summaries/app.md (thread_id=app)\n");
+  writeFileSync(join(source.root, "rollout_summaries/app.md"), "thread_id: app\n\n- Independent evidence.\n");
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /conflict.*app/i);
+});
+
+test("referencing another project's note does not authorize replacing it with a tombstone", async () => {
+  const source = fixture(), registry = join(source.root, "MEMORY.md");
+  const path = "extensions/ad_hoc/notes/other.md", note = "- Separate billing credentials by tenant.\n";
+  writeFileSync(join(source.root, path), note);
+  writeFileSync(registry, readFileSync(registry, "utf8").replace("## Task 1: Delivery", `See [reference](${path}).\n\n## Task 1: Delivery`));
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 200);
+  assert.equal(readFileSync(join(source.root, path), "utf8"), note);
+});
+
+test("outside Task Group ownership conflicts with the session start before database removal", async () => {
+  const source = fixture(), registry = join(source.root, "MEMORY.md");
+  writeFileSync(registry, readFileSync(registry, "utf8").replace("cwd=/work/app;", "cwd=/work/application;"));
+  const before = projectBytes(source.home);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /conflict.*app/i);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 400);
+  assert.deepEqual(projectBytes(source.home), before);
 });
 
 test("a relative link with parentheses protects a rollout selected by session metadata alone", async () => {

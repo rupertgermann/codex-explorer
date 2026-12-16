@@ -1,29 +1,25 @@
 import type { ForgetSection } from "./memory-forget.ts";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { visit } from "unist-util-visit";
 import { posix } from "node:path";
 
-// An unquoted Markdown destination can contain balanced or escaped parentheses.
-function destination(token: string) {
-  let depth = 0;
-  for (let i = 0; i < token.length; i++) {
-    if (token[i] === "\\") i++;
-    else if (token[i] === "(") depth++;
-    else if (token[i] === ")" && depth-- === 0) return token.slice(0, i);
-  }
-  return token;
-}
-
 /** Resolve relative Markdown links once per source, alongside literal corpus paths. */
-export function memoryReferences(text: string, sourcePath: string) {
+export function memoryReferences(text: string, sourcePath: string, onRawThread?: (id: string) => void) {
   const paths = new Set<string>();
-  for (const match of text.matchAll(/(?:\]\(|^[ \t]*\[[^\]\n]+\]:)\s*(?:<([^>\n]+)>|(?=(\S+)))/gm)) {
-    const target = match[1] ?? destination(match[2]);
+  if (text.includes("](") || text.includes("]:")) visit(fromMarkdown(text), node => {
+    if (node.type !== "link" && node.type !== "image" && node.type !== "definition") return;
     try {
-      const decoded = decodeURIComponent(target.split(/[?#]/, 1)[0].replace(/\\([()])/g, "$1"));
-      if (/^[a-z][a-z0-9+.-]*:/i.test(decoded)) continue;
-      paths.add(decoded.startsWith("/") ? posix.normalize(decoded.slice(1)) : posix.join(posix.dirname(sourcePath), decoded));
+      const [url, fragment] = node.url.split("#", 2);
+      const decoded = decodeURIComponent(url.split("?", 1)[0]);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(decoded)) return;
+      const path = !decoded ? sourcePath : decoded.startsWith("/") ? posix.normalize(decoded.slice(1)) : posix.join(posix.dirname(sourcePath), decoded);
+      if (onRawThread && path === "raw_memories.md" && fragment?.startsWith("thread-")) {
+        onRawThread(decodeURIComponent(fragment.slice(7)));
+      } else paths.add(path);
     } catch { /* An invalid URL cannot establish a relative path. */ }
-  }
-  return (candidate: string) => text.includes(candidate) || paths.has(candidate);
+  });
+  return (candidate: string) => paths.has(candidate) || (onRawThread && candidate === "raw_memories.md"
+    ? /raw_memories\.md(?!#thread-)/.test(text) : text.includes(candidate));
 }
 
 export function* threadReferences(content: string, purpose: "ownership" | "retention") {
@@ -46,10 +42,12 @@ export function protectSharedEvidence(
   files: Map<string, string>,
   proposed: ForgetSection[],
   matchTarget: (section: ForgetSection) => ForgetSection["match"],
+  inspectOnly: ForgetSection[],
 ) {
   const byPath = Map.groupBy(proposed, section => section.path);
   const candidates = new Map([...byPath].filter(([, ranges]) =>
     ranges[0].kind === "rollout" || ranges[0].kind === "ad-hoc"));
+  for (const section of inspectOnly) candidates.set(section.path, [section]);
   const headers = [...(files.get("raw_memories.md") ?? "").matchAll(/^## Thread `([^`]+)`/gm)];
   const raw = Map.groupBy(byPath.get("raw_memories.md") ?? [], section =>
     headers.findLast(header => header.index <= section.startOffset)?.[1]);
@@ -76,8 +74,8 @@ export function protectSharedEvidence(
       raw.get(id)?.forEach(section => retain(section, path));
     }
     if (!candidates.size && !raw.size) break;
-    const references = memoryReferences(content, path);
-    if (raw.size && path !== "raw_memories.md" && references("raw_memories.md")) {
+    const references = memoryReferences(content, path, id => raw.get(id)?.forEach(section => retain(section, path)));
+    if (raw.size && references("raw_memories.md")) {
       byPath.get("raw_memories.md")?.forEach(section => retain(section, path));
     }
     for (const [target, ranges] of candidates) {

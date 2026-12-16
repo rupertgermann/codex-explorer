@@ -34,7 +34,7 @@ Bei genau einem eindeutigen Treffer wird die dauerhafte Quelle automatisch best�
 
 Jede Änderung an der Auswahl sperrt **Apply Forget plan**, bis du den Plan mit **Update plan** neu berechnet hast. Zwei unterschiedliche Pfade gelten auch bei gleichem Begleittext als unterschiedliche Quellen. Wenn die Auswahl eine ganze Task Group umfasst, siehst du deren vollständigen Inhalt in der Vorschau. Bleibt ein anderer angebotener Eintrag derselben Gruppe abgewählt, beschränkt Explorer die Änderung dort auf die bestätigten Abschnitte.
 
-Beide Forget-Varianten erhalten Rollout-Zusammenfassungen, Raw-Threads und Ad-hoc-Notizen, auf die verbleibende Inhalte verweisen. Das gilt auch für indirekte Verweise. Verlinkt etwa eine verbleibende Notiz einen Rollout, der auf einen Raw-Thread verweist, bleiben beide Quellen vollständig erhalten. Unter **Retained shared Memories** siehst du die geschützten Abschnitte und den Grund dafür.
+Beide Forget-Varianten erhalten Rollout-Zusammenfassungen, Raw-Threads und Ad-hoc-Notizen, auf die verbleibende Inhalte verweisen. Das gilt auch für indirekte Verweise. Verlinkt etwa eine verbleibende Notiz einen Rollout, der auf einen Raw-Thread verweist, bleiben beide Quellen vollständig erhalten. Unter **Retained Memories and evidence** siehst du die geschützten Abschnitte und den Grund dafür.
 
 Enthält eine geschützte Quelle die zu löschende Memory, nennt die Vorschau den Verweis und sperrt **Apply Forget plan**. Auch eine bestätigte Quellenauswahl hebt diese Sperre nicht auf. **Close** beendet die Vorschau ohne Änderungen.
 
