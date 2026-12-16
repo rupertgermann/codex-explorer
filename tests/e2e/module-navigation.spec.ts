@@ -1,5 +1,18 @@
 import { expect, test } from "@playwright/test";
 
+test("short desktop windows can show a full session row above the support links", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+  const sidebar = page.getByRole("complementary");
+  await sidebar.getByRole("button", { name: "Session archive" }).click();
+  const session = sidebar.getByRole("button", { name: /^atlas-project User atlas-session/ });
+  await session.scrollIntoViewIfNeeded();
+  await expect(session).toBeInViewport({ ratio: 1 });
+  await expect(sidebar.getByRole("navigation", { name: "Support Codex Explorer" })).toBeInViewport({ ratio: 1 });
+  await session.click();
+  await expect(page.getByText("Investigate the atlas workflow across all local Codex sources.").last()).toBeVisible();
+});
+
 test("keeps all five main modules above module navigation", async ({ page }) => {
   await page.setViewportSize({ width: 1115, height: 700 });
   await page.goto("/");
