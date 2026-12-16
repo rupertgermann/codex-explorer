@@ -263,37 +263,41 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
       const decoder = new TextDecoder();
       let buffer = "";
 
-      const accept = (update: TranscriptUpdate) => {
-        if (controller.signal.aborted) return;
-        if (update.type === "entry") entries.push(update.entry);
-        if (update.type === "progress") {
-          setFullProgress(update.totalBytes ? update.scannedBytes / update.totalBytes : 0);
-          setSession((current) => current?.path === path
-            ? { ...current, entries: [...entries], metrics: { ...current.metrics, scannedBytes: update.scannedBytes } }
-            : current);
-        }
-        if (update.type === "complete") {
-          setSession((current) => current?.path === path ? { ...update.session, entries: [...entries] } : current);
-          setFullProgress(1);
-          setFullScanComplete(true);
-        }
-        if (update.type === "error") throw new Error(update.error);
-      };
-
+      let completed: Omit<SessionDetail, "entries"> | undefined;
       while (true) {
         const { done, value } = await reader.read();
+        controller.signal.throwIfAborted();
         buffer += decoder.decode(value, { stream: !done });
         const lines = buffer.split("\n");
-        buffer = done ? "" : lines.pop() ?? "";
-        for (const line of lines) if (line) accept(JSON.parse(line) as TranscriptUpdate);
-        if (done) {
-          if (buffer.trim()) accept(JSON.parse(buffer) as TranscriptUpdate);
-          break;
+        if (!done) buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const update = JSON.parse(line) as TranscriptUpdate;
+          if (update.type === "error") throw new Error(update.error);
+          if (completed) throw new Error("Unexpected data after the final transcript message.");
+          if (update.type === "entry") entries.push(update.entry);
+          if (update.type === "progress") {
+            setFullProgress(update.totalBytes ? update.scannedBytes / update.totalBytes : 0);
+            const visible = [...entries];
+            setSession(current => current?.path === path
+              ? { ...current, entries: visible, metrics: { ...current.metrics, scannedBytes: update.scannedBytes } }
+              : current);
+          }
+          if (update.type === "complete") completed = update.session;
         }
+        if (done) break;
       }
-      if (!controller.signal.aborted) setMessage({ kind: "success", text: `Scanned the complete transcript (${formatNumber(entries.length)} visible entries).` });
+      if (!completed || completed.path !== path || !completed.metrics || !completed.truncation) {
+        throw new Error("Transcript scan incomplete. The stream ended without a final message for this session.");
+      }
+      setSession({ ...completed, entries });
+      setFullProgress(1);
+      setFullScanComplete(true);
+      setMessage({ kind: "success", text: `Scanned the complete transcript (${formatNumber(entries.length)} visible entries).` });
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) {
+      if (fullScanAbort.current !== controller) return;
+      setSession(session);
+      if (!controller.signal.aborted) {
         setMessage({ kind: "error", text: error instanceof Error ? error.message : "Complete transcript scan failed." });
       }
     } finally {
