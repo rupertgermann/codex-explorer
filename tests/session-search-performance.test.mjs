@@ -146,15 +146,17 @@ test("a hit beyond the excerpt limit is indexed even in the same decoded chunk",
 
 test("a skipped excerpt is not a negative match, and a partial scan cannot rule out a later hit", async t => {
   const { repository, root, write, opens } = archive(t);
-  // Finish 13 batches of eight before visiting the older candidates.
-  for (let i = 1; i <= 104; i++) write(i + ".jsonl.zst", i, "needle");
-  write("old.jsonl.zst", 0, "needle special");
+  // Pick the two candidates after 13 complete batches in the archive's traversal order.
+  for (let i = 1; i <= 106; i++) write(i + ".jsonl.zst", i, "needle");
+  const entries = await fs.promises.readdir(root, { withFileTypes: true });
+  const [old, tail] = entries.slice(-2).map(entry => entry.name);
+  write(old, 0, "needle special");
   const header = JSON.stringify({ type: "session_meta", timestamp: "2025-01-01", payload: { id: "tail" } });
-  fs.writeFileSync(join(root, "tail.jsonl.zst"), zstdCompressSync(header + "\n" + "needle\n".repeat(3) + "x".repeat(64000) + "late marker\n"));
+  fs.writeFileSync(join(root, tail), zstdCompressSync(header + "\n" + "needle\n".repeat(3) + "x".repeat(64000) + "late marker\n"));
   assert.equal((await repository.search("needle")).length, 100);
-  assert.ok(opens.indexOf("old.jsonl.zst") >= 104);
-  assert.deepEqual((await repository.search("needle special")).map(r => r.path), ["old.jsonl.zst"]);
-  assert.deepEqual((await repository.search("late marker")).map(r => r.path), ["tail.jsonl.zst"]);
+  assert.ok(opens.indexOf(old) >= 104);
+  assert.deepEqual((await repository.search("needle special")).map(r => r.path), [old]);
+  assert.deepEqual((await repository.search("late marker")).map(r => r.path), [tail]);
 });
 
 test("trigram checks respect Unicode case mapping, UTF-8 boundaries and cross-chunk hits", async t => {
