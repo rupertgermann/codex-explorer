@@ -4,6 +4,8 @@ A private, local Next.js workspace for exploring Codex data under `~/.codex`: SQ
 
 > **Runs on your machine, against your data.** No telemetry is sent and no external service is used. Browsing is read-only; Memory changes require explicit confirmation. Reports and backups stay local.
 
+Support Codex Explorer on [Patreon](https://www.patreon.com/rupertgermann) or [Buy Me a Coffee](https://buymeacoffee.com/rupertgermann).
+
 ## What it does
 
 Five workspaces share responsive navigation, with module-specific controls in the desktop sidebar and collapsible file/session browsers on mobile. Search is the starting workspace. Your selected workspace is remembered across reloads, and open documents, filters, chart ranges, and SQL drafts stay in place when switching workspaces. Leaving an unsaved Memory edit requires confirmation.
@@ -20,6 +22,8 @@ The Aurora Studio appearance supports **Light**, **Dark**, and **System** in the
 - Searches database, table, column, type, and index metadata, not database row contents; use the table browser or Query lab for records
 
 ### SQLite databases
+
+![SQLite overview showing database size, table and row counts, thread activity, and a breakdown by model](docs/images/sqlite_1.png)
 
 - Discovers SQLite stores in `~/.codex` and `~/.codex/sqlite`
 - Adapts to schema changes through live table, column, index, and foreign-key discovery
@@ -62,6 +66,8 @@ The first search after a restart can be slower for long compressed transcripts. 
 The search cache can also remember one query that found no match per compressed file. The filters and queries stay in memory and disappear when the server stops. See [session search performance](docs/session-search-performance.md) for benchmarks and cache limits.
 
 ### Usage report
+
+![Usage report showing session totals, active hours, and hourly token usage alongside remaining account quota](docs/images/usage_report.png)
 
 - Scans plain and Zstandard-compressed active and archived sessions on demand, with cancellation and deduplication of repeated counters and copied events. Plain copies take precedence within a directory; active copies take precedence over the same archived rollout
 - Groups input, cached input, output, and reasoning tokens by model, reasoning effort, and historical speed, with separate main-session and subagent totals

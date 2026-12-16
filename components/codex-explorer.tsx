@@ -15,11 +15,13 @@ import {
   CircleDot,
   Clock3,
   Code2,
+  Coffee,
   Copy,
   Database,
   Download,
   FileCode2,
   HardDrive,
+  Heart,
   Layers3,
   Loader2,
   Menu,
@@ -117,6 +119,22 @@ function MetricCard({ label, value, detail, icon: Icon }: { label: string; value
   );
 }
 
+function WorkspaceFooter() {
+  return (
+    <div className="mt-3 shrink-0 space-y-2 border-t pt-2 lg:mt-0 lg:px-3 lg:pb-3">
+      <nav aria-label="Support Codex Explorer" className="flex flex-wrap items-center justify-center gap-x-4 text-xs font-medium text-muted-foreground">
+        <a href="https://www.patreon.com/rupertgermann" target="_blank" rel="noopener noreferrer" className="flex min-h-9 items-center gap-1 hover:text-foreground lg:min-h-6">
+          <Heart aria-hidden="true" className="size-3.5" /> Patreon
+        </a>
+        <a href="https://buymeacoffee.com/rupertgermann" target="_blank" rel="noopener noreferrer" className="flex min-h-9 items-center gap-1 hover:text-foreground lg:min-h-6">
+          <Coffee aria-hidden="true" className="size-3.5" /> Buy Me a Coffee
+        </a>
+      </nav>
+      <AppearanceControl />
+    </div>
+  );
+}
+
 function Sidebar({ databases, selectedId, onSelect, filter, setFilter, workspace, onWorkspaceChange }: { databases: DatabaseInfo[]; selectedId: string; onSelect: (id: string) => void; filter: string; setFilter: (value: string) => void; workspace: Workspace; onWorkspaceChange: (workspace: Workspace) => void }) {
   const groups = useMemo(() => {
     const map = new Map<string, DatabaseInfo[]>();
@@ -157,7 +175,7 @@ function Sidebar({ databases, selectedId, onSelect, filter, setFilter, workspace
           </div>
         ))}
       </div> : <div id="module-sidebar" className="min-h-0 flex-1" />}
-      <div className="shrink-0 border-t p-3"><AppearanceControl /></div>
+      <WorkspaceFooter />
     </aside>
   );
 }
@@ -464,7 +482,10 @@ export function CodexExplorer({ initialWorkspace }: { initialWorkspace: Workspac
       <main id="main-content" tabIndex={-1} className="min-h-screen min-w-0 focus-visible:outline-none lg:ml-[232px] [@media(width>1680px)]:ml-[290px]" onKeyDown={event => { if (event.key === "Escape" && mobileMenu) { setMobileMenu(false); mobileMenuButton.current?.focus(); } }}>
         <div className="sticky top-0 z-30 border-b bg-background/95 px-4 py-3 backdrop-blur sm:px-6 lg:hidden">
           <div className="flex items-center justify-between gap-3"><span className="flex items-center gap-2 text-sm font-semibold"><Layers3 className="size-5 text-primary" />Codex Explorer</span><Button ref={mobileMenuButton} variant="outline" size="sm" aria-label="Choose workspace" aria-expanded={mobileMenu} aria-controls="mobile-workspaces" onClick={() => setMobileMenu(value => !value)}>{mobileMenu ? <X className="size-4" /> : <Menu className="size-4" />}{WORKSPACES.find(item => item.id === workspace)?.short}</Button></div>
-          {mobileMenu && <div id="mobile-workspaces"><nav aria-label="Workspaces" className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">{WORKSPACES.map(item => <Button key={item.id} aria-label={item.id === "search" ? "Search" : item.label} aria-current={workspace === item.id ? "page" : undefined} variant={workspace === item.id ? "default" : "outline"} className="justify-start" onClick={() => selectWorkspace(item.id)}><item.icon className="size-4" />{item.short}</Button>)}</nav><div className="mt-3 border-t pt-3"><AppearanceControl /></div></div>}
+          {mobileMenu && <div id="mobile-workspaces">
+            <nav aria-label="Workspaces" className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">{WORKSPACES.map(item => <Button key={item.id} aria-label={item.id === "search" ? "Search" : item.label} aria-current={workspace === item.id ? "page" : undefined} variant={workspace === item.id ? "default" : "outline"} className="justify-start" onClick={() => selectWorkspace(item.id)}><item.icon className="size-4" />{item.short}</Button>)}</nav>
+            <WorkspaceFooter />
+          </div>}
         </div>
         <div className="mx-auto max-w-[1680px] px-4 py-6 sm:px-6 lg:p-7">
           {mountedWorkspaces.includes("search") && <div hidden={workspace !== "search"}><UnifiedSearch active={workspace === "search"} databases={databases} catalogError={error} onOpenMemory={path => { setMemoryTarget({ path, key: Date.now() }); selectWorkspace("memory"); }} onOpenSession={(path, query) => { setSessionTarget({ path, query, key: Date.now() }); selectWorkspace("sessions"); }} onOpenDatabase={id => { setSelectedId(id); setTableTarget(undefined); selectTab("schema"); selectWorkspace("databases"); }} /></div>}
