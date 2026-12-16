@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-test("short desktop windows can show a full session row above the support links", async ({ page }) => {
+test("short desktop windows can show full session and Memory rows above the support links", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
   const sidebar = page.getByRole("complementary");
@@ -11,6 +11,14 @@ test("short desktop windows can show a full session row above the support links"
   await expect(sidebar.getByRole("navigation", { name: "Support Codex Explorer" })).toBeInViewport({ ratio: 1 });
   await session.click();
   await expect(page.getByText("Investigate the atlas workflow across all local Codex sources.").last()).toBeVisible();
+
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await sidebar.getByRole("button", { name: "Markdown memory" }).click();
+  const file = sidebar.getByRole("button", { name: /Atlas search fixture/ });
+  await file.scrollIntoViewIfNeeded();
+  await expect(file).toBeInViewport({ ratio: 1 });
+  await file.click();
+  await expect(page.getByRole("heading", { name: "Atlas search fixture" })).toBeVisible();
 });
 
 test("keeps all five main modules above module navigation", async ({ page }) => {
