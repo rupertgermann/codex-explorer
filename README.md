@@ -49,8 +49,17 @@ See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual
 - Caches the catalog and refreshes it when a search result is missing. Months and days use local time. Unreadable files are reported alongside the available sessions
 - Browses human messages and tool calls from current and legacy session formats, excluding explicitly tagged injected context and deduplicating mirrored conversation records
 - Distinguishes user, Codex-subtask, automation, and legacy sessions and browses their parent-child relationships as an expandable thread forest; lists reveal more sessions in batches
-- Streams complete transcripts on demand and exposes every file through a bounded, byte-paginated Raw JSONL viewer
-- Searches session contents explicitly with a bounded full-text scan
+- Streams transcripts on demand and exposes every file through a bounded, byte-paginated Raw JSONL viewer
+
+If a preview stops early, choose **Scan complete transcript**. Explorer only reports success after it receives a valid final message for the selected session and the stream ends. If you cancel or the stream fails, Explorer restores the preview so you can retry. A complete scan reads the whole file and displays up to 20,000 entries.
+
+#### Searching sessions
+
+Enter 3–200 characters in **Sessions** or **Search everything**. Both search the configured sessions directory. The session scan has a 20-second deadline and returns up to 100 readable matches across plain and compressed files, newest session start time first. The file path breaks ties.
+
+The first search after a restart can be slower for long compressed transcripts. When a search reads a compressed file to the end, Explorer can build a small in-memory index (a Bloom filter). Later searches can skip unchanged files when the filter rules out a match. Explorer checks possible matches against the file itself.
+
+The search cache can also remember one query that found no match per compressed file. The filters and queries stay in memory and disappear when the server stops. See [session search performance](docs/session-search-performance.md) for benchmarks and cache limits.
 
 ### Usage report
 
@@ -80,7 +89,11 @@ The running process also keeps an estimated 64 MiB of evidence and 8 MiB of head
 
 All report processing runs in the app's TypeScript runtime; no Python process, external account API, or private reference-report directory is required.
 
-Tokens are input + output. Cached input and reasoning output are subsets. Invalid counters leave the last valid baseline intact. Equal increments at the same timestamp count separately within a file. An active rollout takes precedence over an archived copy with the same session ID and uncompressed filename, even if the directory changed. Forks without replayed counters start from their first recorded request. Foreign thread snapshots and resumed segments with a matching earlier counter establish inherited baselines. Separate compaction usage records are matched to their compaction marker by response ID and included once unless already covered by a cumulative counter.
+Tokens are input + output. Cached input and reasoning output are subsets. Invalid counters leave the last valid baseline intact. Equal increments at the same timestamp count separately within a file. An active rollout takes precedence over an archived copy with the same session ID and uncompressed filename, even if the directory changed. Forks without replayed counters start from their first recorded request.
+
+Snapshots from another thread establish a baseline. When a session resumes, Explorer also checks earlier counters, including those outside the report period. If a counter carries over 100 tokens and the next reading reaches 130, only the 30 new tokens count toward the resumed session.
+
+Explorer matches compaction requests to their markers by response ID. It adds the request's usage separately only if the counters haven't already included it. A carried-over total alone cannot account for a new compaction.
 
 Explorer reads recorded model and effort values, including `gpt-6.3-astra` and `max`. It makes no model requests. Historical `service_tier` values `priority` and `fast` map to fast, `default` and `normal` to normal. Automatic or unavailable settings count as unknown. Earlier `ultrafast` records remain distinct. The [GPT-6.3 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra) describes persistent reasoning as a separate mode. Explorer never infers it from effort or elapsed time.
 
@@ -139,7 +152,7 @@ npm run test:mutation
 ```
 
 Node 24 or newer is recommended because the app uses the built-in `node:sqlite` module and does not need a native SQLite package.
-Session full-text search, including unified search, also expects [`rg` (ripgrep)](https://github.com/BurntSushi/ripgrep) on `PATH`. Unified search requires at least three characters. Session search has a 20-second deadline and returns the newest 100 readable matches across plain and compressed files, breaking ties by path. See [session search performance](docs/session-search-performance.md) for caching, benchmarks and trade-offs.
+Session full-text search, including unified search, also expects [`rg` (ripgrep)](https://github.com/BurntSushi/ripgrep) on `PATH`.
 
 Browser checks require Google Chrome and a successful `npm run build`; the Playwright configuration starts a separate production server on `127.0.0.1:3317` against temporary fixture data, not your Codex home.
 
