@@ -2,8 +2,16 @@ import type { SessionSearchResult, SessionSummary } from "./sessions.ts";
 
 const RESULT_LIMIT = 100;
 
-export function newestFirst(left: SessionSummary, right: SessionSummary) {
+export type SearchRank = Pick<SessionSummary, "path" | "startedAt">;
+
+export function newestFirst(left: SearchRank, right: SearchRank) {
   return right.startedAt - left.startedAt || left.path.localeCompare(right.path);
+}
+
+/** Reserve slots for earlier candidates in this batch. Misses free those slots for backfill. */
+export function canRank(results: SessionSearchResult[], candidate: SearchRank, ahead = 0) {
+  const cutoff = results[RESULT_LIMIT - 1 - ahead];
+  return !cutoff || newestFirst(candidate, cutoff) < 0;
 }
 
 /** Keep only the best matches seen so far, regardless of archive order or format. */

@@ -1,4 +1,4 @@
-import { newestFirst, insertRankedMatch } from "./session-search-ranking.ts";
+import { newestFirst, insertRankedMatch, canRank, type SearchRank } from "./session-search-ranking.ts";
 import { SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
 import { sessionCalendar } from "./session-tree.ts";
 import { spawn } from "node:child_process";
@@ -117,6 +117,8 @@ const SEARCH_TIMEOUT_MS = 20_000;
 const PROGRESS_INTERVAL = 4 * 1024 * 1024;
 const sessionCatalogCache = new Map<string, SessionCatalog>();
 const summaryCache = new SessionFileCache<SessionSummary>(8 * 1024 * 1024, "scan-resistant");
+// Compact rank keys outlive evicted headers. No queries, matches or transcript content.
+const searchRanks = new SessionFileCache<number>(16 * 1024 * 1024, "scan-resistant");
 
 export class SessionPathError extends Error {
   constructor(message = "The requested JSONL file is outside the sessions directory.") {
@@ -175,30 +177,37 @@ async function* catalogPaths(root: string, signal?: AbortSignal, directory = roo
   }
 }
 
-async function sessionHeader(path: string, signal?: AbortSignal): Promise<JsonRecord | null> {
-  const parts: Buffer[] = [];
+// Keep the decoded prefix for search so that reading the header never requires
+// rewinding a compressed stream. A legacy header needs the entire bounded file.
+async function sessionHeader(stream: AsyncGenerator<Buffer>, prefix: Buffer[]): Promise<JsonRecord | null> {
   let bytes = 0;
-  for await (const chunk of sessionStream(path, signal)) {
-    const newline = chunk.indexOf(10);
-    const part = newline < 0 ? chunk : chunk.subarray(0, newline);
-    bytes += part.length;
+  let first: JsonRecord | undefined;
+  while (true) {
+    const { value, done } = await stream.next();
+    if (!done) prefix.push(value);
+    const newline = done ? 0 : value.indexOf(10);
+    if (!first && newline >= 0) {
+      if (bytes + newline > LINE_SIZE_LIMIT) return null;
+      try { first = JSON.parse(Buffer.concat(prefix, bytes + newline).toString("utf8")); }
+      catch { return null; }
+      if (!first || !string(first.type)) return null;
+      if (first.type === "session_meta") return first;
+    }
+    if (done) break;
+    bytes += value.length;
     if (bytes > LINE_SIZE_LIMIT) return null;
-    parts.push(part);
-    if (newline >= 0) break;
   }
-  let first: JsonRecord;
-  try { first = JSON.parse(Buffer.concat(parts, bytes).toString("utf8")); }
-  catch { return null; }
-  if (!string(first?.type)) return null;
-  if (first.type === "session_meta") return first;
 
-  // Only fully checked legacy streams may rely on a filename. Later metadata
-  // could belong to an embedded parent, so it cannot establish ownership.
-  let ambiguous = false;
-  const scan = await scanJsonl(path, LINE_SIZE_LIMIT, record => {
-    if (!string(record?.type) || record.type === "session_meta") ambiguous = true;
-  }, { signal });
-  return ambiguous || scan.skippedLines || scan.scanLimitReached ? null : first;
+  // Later metadata may belong to a parent. Never trust a partial or ambiguous legacy file.
+  const legacy = Buffer.concat(prefix, bytes).toString("utf8");
+  for (const line of legacy.matchAll(/[^\n]+/g)) {
+    if (line.index === 0) continue;
+    try {
+      const record = JSON.parse(line[0]);
+      if (!string(record?.type) || record.type === "session_meta") return null;
+    } catch { return null; }
+  }
+  return first ?? null;
 }
 
 function projectName(cwd: string) {
@@ -221,8 +230,15 @@ async function summary(root: string, path: string, signal?: AbortSignal): Promis
   const revision = sessionFileRevision(absolutePath);
   const cached = summaryCache.get(absolutePath, revision);
   if (cached) return { ...cached, path };
+  const stream = sessionStream(absolutePath, signal);
+  try {
+    const record = await sessionHeader(stream, []);
+    return cacheHeader(absolutePath, path, revision, record, signal);
+  } finally { await stream.return(undefined); }
+}
+
+function cacheHeader(absolutePath: string, path: string, revision: string, record: JsonRecord | null, signal?: AbortSignal) {
   const file = statSync(absolutePath);
-  const record = await sessionHeader(absolutePath, signal);
   const payload = record?.type === "session_meta" ? object(record.payload) : {};
   const id = string(payload.id) || string(payload.session_id);
   const startedAt = timestamp(record?.timestamp, timestamp(payload.timestamp, NaN));
@@ -396,33 +412,39 @@ function sessionSearchMatch(rawLine: string, line: number, query: string): Sessi
   return { line, kind: "raw", excerpt: searchExcerpt(readable, query) };
 }
 
-async function streamMatches(path: string, query: string, signal: AbortSignal) {
+async function streamMatches(stream: AsyncGenerator<Buffer>, prefix: Buffer[], query: string, collect: boolean) {
   const matches: SessionSearchMatch[] = [], decoder = new StringDecoder("utf8");
   const needle = query.toLocaleLowerCase();
-  let line = 1, tail = "", excerpt = "";
+  let line = 1, tail = "", excerpt = "", hits = 0, found = false;
   let record: string | null = "";
   const accept = (fragment: string, endOfLine: boolean) => {
     // Keep normal records intact for role detection. Oversized lines need only the matching excerpt.
-    if (record !== null) record = record.length + fragment.length <= LINE_SIZE_LIMIT ? record + fragment : null;
-    if (!excerpt) {
+    if (collect && record !== null) record = record.length + fragment.length <= LINE_SIZE_LIMIT ? record + fragment : null;
+    if (!found) {
       const text = tail + fragment, index = text.toLocaleLowerCase().indexOf(needle);
-      if (index >= 0) excerpt = text.slice(Math.max(0, index - 120), index + query.length + 160);
+      found = index >= 0;
+      if (found && collect) excerpt = text.slice(Math.max(0, index - 120), index + query.length + 160);
       tail = text.slice(-(query.length + 120));
     }
     if (endOfLine) {
-      if (excerpt) matches.push(sessionSearchMatch(record ?? excerpt, line, query));
-      line++; tail = ""; excerpt = ""; record = "";
+      if (found) {
+        hits++;
+        if (collect) matches.push(sessionSearchMatch(record ?? excerpt, line, query));
+      }
+      line++; tail = ""; excerpt = ""; record = ""; found = false;
     }
   };
-  for await (const chunk of sessionStream(path, signal)) {
+  function consume(chunk: Buffer) {
     const parts = decoder.write(chunk).split("\n");
-    for (let i = 0; i < parts.length; i++) {
-      accept(parts[i], i < parts.length - 1);
-      if (matches.length >= 3) return matches;
-    }
+    for (let i = 0; i < parts.length && hits < 3; i++) accept(parts[i], i < parts.length - 1);
   }
-  accept(decoder.end(), true);
-  return matches;
+  for (const chunk of prefix) consume(chunk);
+  for await (const chunk of stream) {
+    if (hits >= 3) return { matches, fullyRead: false };
+    consume(chunk);
+  }
+  if (hits < 3) accept(decoder.end(), true);
+  return { matches, fullyRead: true };
 }
 
 // rg --json emits entire matching lines, including multi-megabyte tool output.
@@ -536,27 +558,72 @@ export class SessionRepository {
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     const results: SessionSearchResult[] = [];
     const priority = { user: 0, assistant: 1, tool: 2, metadata: 3, raw: 4 };
+    const ranked: SearchRank[] = [];
+    const realRoot = realpathSync.native(this.root);
+    const batchSize = 8;
+    const remember = (absolute: string, revision: string, startedAt: number) => {
+      searchRanks.set(absolute, revision, startedAt, Buffer.byteLength(absolute) + revision.length + 96);
+    };
+    const visit = async (path: string, phase: "rank" | "read") => {
+      const absolute = this.checkedPath(path, realRoot);
+      const revision = sessionFileRevision(absolute);
+      const knownStart = searchRanks.get(absolute, revision);
+      const compressed = path.endsWith(".zst");
+      // Ripgrep already found the plain hits. Unverified compressed files must
+      // still be scanned for read errors, even when their headers are cached.
+      if (phase === "rank" && (knownStart !== undefined || !compressed)) {
+        const startedAt = knownStart ?? (await summary(this.root, path, signal)).startedAt;
+        if (knownStart === undefined) remember(absolute, revision, startedAt);
+        ranked.push({ path, startedAt });
+        return;
+      }
+
+      const stream = sessionStream(absolute, signal);
+      try {
+        const prefix: Buffer[] = [];
+        const cached = summaryCache.get(absolute, revision);
+        const record = cached ? null : await sessionHeader(stream, prefix);
+        const header = () => cached ? { ...cached, path } : cacheHeader(absolute, path, revision, record, signal);
+        // Selective searches can miss thousands of already ranked files.
+        // Rebuild an evicted summary only for a hit or a new revision.
+        const info = knownStart === undefined ? header() : undefined;
+        const { matches, fullyRead } = await streamMatches(stream, prefix, needle, !info || canRank(results, info));
+        // A header or an early hit alone cannot prove that the compressed tail is readable.
+        if (fullyRead && compressed && info && sessionFileRevision(absolute) === revision) {
+          remember(absolute, revision, info.startedAt);
+        }
+        if (!matches.length) return;
+        matches.sort((a, b) => priority[a.kind] - priority[b.kind] || a.line - b.line);
+        insertRankedMatch(results, { ...(info ?? header()), matches });
+      } finally { await stream.return(undefined); }
+    };
+
+    const batch = async (paths: string[], phase: "rank" | "read") => {
+      signal.throwIfAborted();
+      const outcomes = await Promise.allSettled(paths.map(path => visit(path, phase)));
+      signal.throwIfAborted();
+      outcomes.forEach((result, index) => {
+        if (result.status === "rejected") options.onUnreadable?.(paths[index]);
+      });
+    };
+
     try {
       const paths = await matchingPlainFiles(this.root, needle, signal, options.onUnreadable);
       for await (const path of catalogPaths(this.root, signal)) {
         if (path.endsWith(".zst")) paths.push(path);
       }
-      // A bounded batch overlaps file reads without retaining excerpts for the whole archive.
-      const batchSize = 8;
       for (let i = 0; i < paths.length; i += batchSize) {
-        signal.throwIfAborted();
-        const batch = paths.slice(i, i + batchSize);
-        const candidates = await Promise.allSettled(batch.map(async path => {
-          const matches = await streamMatches(this.resolveSessionPath(path), needle, signal);
-          if (!matches.length) return null;
-          matches.sort((a, b) => priority[a.kind] - priority[b.kind] || a.line - b.line);
-          return { ...await summary(this.root, path, signal), matches };
-        }));
-        signal.throwIfAborted();
-        for (const [index, result] of candidates.entries()) {
-          if (result.status === "rejected") options.onUnreadable?.(batch[index]);
-          else if (result.value) insertRankedMatch(results, result.value);
-        }
+        // Warm rank lookups can otherwise starve the timeout and client disconnect.
+        if (i % 128 === 0) await setImmediate();
+        await batch(paths.slice(i, i + batchSize), "rank");
+      }
+
+      // Backfill rejected or empty candidates until no remaining path can enter the top 100.
+      ranked.sort(newestFirst);
+      for (let i = 0; i < ranked.length && canRank(results, ranked[i]);) {
+        const next = ranked.slice(i, i + batchSize).filter((candidate, ahead) => canRank(results, candidate, ahead));
+        await batch(next.map(candidate => candidate.path), "read");
+        i += next.length;
       }
       signal.throwIfAborted();
     } catch (error) {
@@ -763,12 +830,15 @@ export class SessionRepository {
   }
 
   resolveSessionPath(path: string) {
+    return this.checkedPath(path);
+  }
+
+  private checkedPath(path: string, realRoot?: string) {
     const absolutePath = resolve(this.root, path);
     if (!absolutePath.startsWith(`${this.root}${sep}`) || !isSessionFile(absolutePath)) throw new SessionPathError();
-    if (!existsSync(absolutePath) || !lstatSync(absolutePath).isFile()) throw new SessionPathError("The requested session file does not exist.");
-    const realRoot = realpathSync(this.root);
-    const realPath = realpathSync(absolutePath);
-    if (!realPath.startsWith(`${realRoot}${sep}`)) throw new SessionPathError();
+    if (!lstatSync(absolutePath, { throwIfNoEntry: false })?.isFile()) throw new SessionPathError("The requested session file does not exist.");
+    const realPath = realpathSync.native(absolutePath);
+    if (!realPath.startsWith(`${realRoot ?? realpathSync.native(this.root)}${sep}`)) throw new SessionPathError();
     return absolutePath;
   }
 }
