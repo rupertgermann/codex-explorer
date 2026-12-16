@@ -1,4 +1,4 @@
-import { newestFirst, rankMatch } from "./session-search-ranking.ts";
+import { newestFirst, insertRankedMatch } from "./session-search-ranking.ts";
 import { SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
 import { sessionCalendar } from "./session-tree.ts";
 import { spawn } from "node:child_process";
@@ -542,9 +542,10 @@ export class SessionRepository {
         if (path.endsWith(".zst")) paths.push(path);
       }
       // A bounded batch overlaps file reads without retaining excerpts for the whole archive.
-      for (let i = 0; i < paths.length; i += 8) {
+      const batchSize = 8;
+      for (let i = 0; i < paths.length; i += batchSize) {
         signal.throwIfAborted();
-        const batch = paths.slice(i, i + 8);
+        const batch = paths.slice(i, i + batchSize);
         const candidates = await Promise.allSettled(batch.map(async path => {
           const matches = await streamMatches(this.resolveSessionPath(path), needle, signal);
           if (!matches.length) return null;
@@ -554,7 +555,7 @@ export class SessionRepository {
         signal.throwIfAborted();
         for (const [index, result] of candidates.entries()) {
           if (result.status === "rejected") options.onUnreadable?.(batch[index]);
-          else if (result.value) rankMatch(results, result.value);
+          else if (result.value) insertRankedMatch(results, result.value);
         }
       }
       signal.throwIfAborted();

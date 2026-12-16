@@ -7,7 +7,7 @@ export function newestFirst(left: SessionSummary, right: SessionSummary) {
 }
 
 /** Keep only the best matches seen so far, regardless of archive order or format. */
-export function rankMatch(results: SessionSearchResult[], candidate: SessionSearchResult) {
+export function insertRankedMatch(results: SessionSearchResult[], candidate: SessionSearchResult) {
   const index = results.findIndex(result => newestFirst(candidate, result) < 0);
   if (index < 0) {
     if (results.length < RESULT_LIMIT) results.push(candidate);
