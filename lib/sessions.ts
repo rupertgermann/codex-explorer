@@ -1,3 +1,4 @@
+import { newestFirst, insertRankedMatch } from "./session-search-ranking.ts";
 import { SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
 import { sessionCalendar } from "./session-tree.ts";
 import { spawn } from "node:child_process";
@@ -428,7 +429,7 @@ async function streamMatches(path: string, query: string, signal: AbortSignal) {
 // Ask only for paths and use the same bounded excerpt reader for both formats.
 function matchingPlainFiles(root: string, query: string, signal: AbortSignal, onUnreadable?: (path: string) => void): Promise<string[]> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("rg", ["--files-with-matches", "--null", "--fixed-strings", "--ignore-case", "--sortr", "path", "--glob", "*.jsonl", "--", query, root], {
+    const child = spawn("rg", ["--files-with-matches", "--null", "--fixed-strings", "--ignore-case", "--glob", "*.jsonl", "--", query, root], {
       stdio: ["ignore", "pipe", "pipe"], signal,
     });
     const paths: string[] = [];
@@ -436,11 +437,7 @@ function matchingPlainFiles(root: string, query: string, signal: AbortSignal, on
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       const files = (pending + chunk).split("\0");
       pending = files.pop() ?? "";
-      for (const file of files) {
-        if (paths.length >= 100) break;
-        paths.push(relative(root, file));
-      }
-      if (paths.length === 100) child.kill();
+      for (const file of files) paths.push(relative(root, file));
     });
     // rg exits with 2 for individual read failures even when it found valid matches.
     const unreadable = new Set<string>();
@@ -456,7 +453,7 @@ function matchingPlainFiles(root: string, query: string, signal: AbortSignal, on
       reject(new SessionSearchError(message));
     });
     child.on("close", code => {
-      if (code === 0 || code === 1 || paths.length === 100 || (code === 2 && unreadable.size > 0 && !stderr)) {
+      if (code === 0 || code === 1 || (code === 2 && unreadable.size > 0 && !stderr)) {
         for (const path of unreadable) onUnreadable?.(path);
         resolvePromise(paths);
       } else reject(new SessionSearchError(stderr.trim() || `Session search exited with code ${code}.`));
@@ -501,7 +498,7 @@ export class SessionRepository {
     await readBatch();
     options.signal?.throwIfAborted();
     summaryCache.prune(this.root, new Set(sessions.map(session => join(this.root, session.path))));
-    sessions.sort((left, right) => right.startedAt - left.startedAt || left.path.localeCompare(right.path));
+    sessions.sort(newestFirst);
     const projects = new Map<string, { sessions: number; bytes: number }>();
     const { months, activeDays } = sessionCalendar(sessions);
     sessions.forEach((session) => {
@@ -540,23 +537,25 @@ export class SessionRepository {
     const results: SessionSearchResult[] = [];
     const priority = { user: 0, assistant: 1, tool: 2, metadata: 3, raw: 4 };
     try {
-      const plain = await matchingPlainFiles(this.root, needle, signal, options.onUnreadable);
-      const compressed: string[] = [];
+      const paths = await matchingPlainFiles(this.root, needle, signal, options.onUnreadable);
       for await (const path of catalogPaths(this.root, signal)) {
-        if (path.endsWith(".zst")) compressed.push(path);
+        if (path.endsWith(".zst")) paths.push(path);
       }
-      let compressedHits = 0;
-      for (const path of [...plain, ...compressed.sort().reverse()]) {
+      // A bounded batch overlaps file reads without retaining excerpts for the whole archive.
+      const batchSize = 8;
+      for (let i = 0; i < paths.length; i += batchSize) {
         signal.throwIfAborted();
-        try {
+        const batch = paths.slice(i, i + batchSize);
+        const candidates = await Promise.allSettled(batch.map(async path => {
           const matches = await streamMatches(this.resolveSessionPath(path), needle, signal);
-          if (!matches.length) continue;
+          if (!matches.length) return null;
           matches.sort((a, b) => priority[a.kind] - priority[b.kind] || a.line - b.line);
-          results.push({ ...await summary(this.root, path, signal), matches });
-          if (path.endsWith(".zst") && ++compressedHits === 100) break;
-        } catch {
-          signal.throwIfAborted();
-          options.onUnreadable?.(path);
+          return { ...await summary(this.root, path, signal), matches };
+        }));
+        signal.throwIfAborted();
+        for (const [index, result] of candidates.entries()) {
+          if (result.status === "rejected") options.onUnreadable?.(batch[index]);
+          else if (result.value) insertRankedMatch(results, result.value);
         }
       }
       signal.throwIfAborted();
@@ -565,7 +564,7 @@ export class SessionRepository {
       if (timeout.aborted) throw new SessionSearchError("Session search exceeded 20 seconds. Try a more specific phrase.");
       throw error;
     }
-    return results.sort((left, right) => right.startedAt - left.startedAt || left.path.localeCompare(right.path)).slice(0, 100);
+    return results;
   }
 
   async rawPage(path: string, options: { offset?: number; byteLimit?: number; signal?: AbortSignal } = {}): Promise<RawSessionPage> {

@@ -139,7 +139,7 @@ npm run test:mutation
 ```
 
 Node 24 or newer is recommended because the app uses the built-in `node:sqlite` module and does not need a native SQLite package.
-Session full-text search, including unified search, also expects [`rg` (ripgrep)](https://github.com/BurntSushi/ripgrep) on `PATH`. Unified search requires at least three characters; session scans are bounded to 20 seconds and 100 matching sessions.
+Session full-text search, including unified search, also expects [`rg` (ripgrep)](https://github.com/BurntSushi/ripgrep) on `PATH`. Unified search requires at least three characters. Session search has a 20-second deadline and returns the newest 100 readable matches across plain and compressed files, breaking ties by path.
 
 Browser checks require Google Chrome and a successful `npm run build`; the Playwright configuration starts a separate production server on `127.0.0.1:3317` against temporary fixture data, not your Codex home.
 

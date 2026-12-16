@@ -298,20 +298,25 @@ test("search aborts before launch and while the child process is running", async
   await assert.rejects(pending, { name: "AbortError" });
 });
 
-test("caps broad session searches at the newest 100 files", async () => {
+for (const format of ["plain", "compressed", "mixed"]) test(`ranks all ${format} matches before limiting excerpts to the newest 100`, async () => {
   const root = sessionRoot();
-  for (let index = 0; index <= 100; index += 1) {
-    writeSession(root, `2026/08/${String(index).padStart(3, "0")}.jsonl`, [
-      { timestamp: new Date(Date.UTC(2026, 7, 1, 0, index)).toISOString(), type: "session_meta", payload: { id: `session-${index}`, cwd: "/work/broad" } },
-      { type: "event_msg", payload: { type: "user_message", message: "Broad needle" } },
-    ]);
+  const expected = [];
+  for (let index = 0; index <= 100; index++) {
+    const id = String(index).padStart(3, "0");
+    const compressed = format === "compressed" || (format === "mixed" && index % 2 === 1);
+    const path = id + (compressed ? ".jsonl.zst" : ".jsonl");
+    const minute = index === 0 ? 101 : format === "mixed" ? Math.ceil(index / 2) : index;
+    const timestamp = new Date(Date.UTC(2026, 7, 1, 0, minute)).toISOString();
+    const content = JSON.stringify({ timestamp, type: "session_meta", payload: { id } }) + "\n"
+      + (JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Broad needle" } }) + "\n").repeat(4);
+    writeFileSync(join(root, path), compressed ? zstdCompressSync(content) : content);
+    if (format === "mixed" && index === 0) writeFileSync(join(root, path + ".zst"), zstdCompressSync(content));
+    expected.push({ path, minute });
   }
-
   const results = await new SessionRepository(root).search("broad needle");
-
-  assert.equal(results.length, 100);
-  assert.equal(results[0].id, "session-100");
-  assert.equal(results.at(-1).id, "session-1");
+  const ordered = expected.sort((a, b) => b.minute - a.minute || a.path.localeCompare(b.path));
+  assert.deepEqual(results.map(r => r.path), ordered.slice(0, 100).map(r => r.path));
+  assert.ok(results.every(result => result.matches.length === 3));
 });
 
 test("reads raw JSONL content in bounded byte pages", async () => {
