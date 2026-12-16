@@ -844,9 +844,15 @@ export class SessionRepository {
   }
 
   resolveSessionPath(path: string) {
-    const absolute = this.sessionFilePath(path);
-    assertContained(absolute, realpathSync.native(this.root));
-    return absolute;
+    try {
+      const absolute = this.sessionFilePath(path);
+      assertContained(absolute, realpathSync.native(this.root));
+      return absolute;
+    } catch (error) {
+      // Keep native lookup errors and absolute archive paths out of API responses.
+      if (error instanceof SessionPathError) throw error;
+      throw new SessionPathError("The requested session file does not exist.");
+    }
   }
 
   private sessionFilePath(path: string) {

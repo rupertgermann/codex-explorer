@@ -101,7 +101,7 @@ test("warm compressed ranking skips older verified files, backfills misses and r
 
 test("three early hits do not certify an unreadable compressed tail for later queries", async t => {
   const { root, repository, write } = archive(t);
-  for (let i = 1; i <= 100; i++) write(i + ".jsonl.zst", i, "needle and other");
+  for (let i = 1; i <= 100; i++) write(i + ".jsonl.zst", i, "other");
   const header = JSON.stringify({ type: "session_meta", timestamp: "2025-01-01", payload: { id: "old" } });
   // The decoder emits one 16 KiB chunk with all hits, then fails on the checksum.
   const data = header + "\n" + '{"type":"event_msg","message":"needle"}\n'.repeat(3) + "x".repeat(24 * 1024);
@@ -110,7 +110,9 @@ test("three early hits do not certify an unreadable compressed tail for later qu
   fs.writeFileSync(join(root, "old.jsonl.zst"), compressed);
   const unreadable = [];
   const options = { onUnreadable: path => unreadable.push(path) };
-  assert.equal((await repository.search("needle", options)).length, 100);
+  const results = await repository.search("needle", options);
+  assert.deepEqual(results.map(result => result.path), ["old.jsonl.zst"]);
+  assert.deepEqual(results[0].matches.map(match => match.line), [2, 3, 4]);
   assert.deepEqual(unreadable, []);
   assert.equal((await repository.search("other", options)).length, 100);
   assert.deepEqual(unreadable, ["old.jsonl.zst"]);
