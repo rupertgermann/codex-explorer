@@ -198,12 +198,129 @@ test("Project Apply requires exact confirmation and rejects stale file and row r
   }
 });
 
+for (const [link, prefix] of [["app.md", "- "], ["app.md", "* "], ["app\\.md", "- "], ["app&#46;md", ""], ["blockquote", "- "]]) {
+  test(`a surviving link to ${link} blocks both workflows for protected text starting with "${prefix}"`, async () => {
+    const source = fixture();
+    fs.appendFileSync(join(source.root, "rollout_summaries/neighbor.md"), link === "blockquote"
+      ? "\n> [background][src]\n>\n> [src]: app.md\n" : `\nSee [evidence](${link}).\n`);
+    const app = join(source.root, "rollout_summaries/app.md");
+    writeFileSync(app, readFileSync(app, "utf8").replace("- Keep", prefix + "Keep"));
+    const before = projectBytes(source.home);
+    const summary = readFileSync(join(source.root, "memory_summary.md"), "utf8");
+    const selection = { summaryLine: summary.split("\n").findIndex(line => line.includes("Keep project routing")) + 1, expectedSummaryHash: memoryHash(summary) };
+    const individual = await forgetRequest(source, { action: "preview", selection });
+    assert.equal(individual.status, 200);
+    for (const plan of [await individual.json(), await preview(source)]) {
+      assert.equal(plan.actionable, false);
+      assert.match(plan.reason, /neighbor\.md/);
+      assert.match(plan.reason, /app\.md/);
+      assert.ok(plan.retainedShared.some(section => section.path === "rollout_summaries/app.md"));
+      assert.ok(!plan.sections.some(section => section.path === "rollout_summaries/app.md"));
+      const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
+      assert.equal(response.status, 400);
+      assert.deepEqual(projectBytes(source.home), before);
+    }
+  });
+}
+
+for (const link of ["#thread-app", "raw_memories.md#thread-app"]) test(`a raw link to ${link} preserves only its target during Apply`, async () => {
+  const source = fixture(), path = join(source.root, "raw_memories.md");
+  fs.appendFileSync(path, `See [app](${link}).\n`);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 200);
+  assert.doesNotMatch(readFileSync(path, "utf8"), /## Thread `app-ui`/);
+  assert.match(readFileSync(path, "utf8"), /## Thread `app`\n\n- Raw details for app\./);
+});
+
+test("a linked note can block either plan even when the exact text is outside a generated bullet", async () => {
+  const source = fixture(), path = "extensions/ad_hoc/notes/routing.md";
+  writeFileSync(join(source.root, path), "* Keep project routing deterministic.\n");
+  writeFileSync(join(source.root, "index.md"), `[note](${path})\n`);
+  const summary = readFileSync(join(source.root, "memory_summary.md"), "utf8");
+  const selection = { summaryLine: summary.split("\n").findIndex(line => line.includes("Keep project routing")) + 1, expectedSummaryHash: memoryHash(summary) };
+  const response = await forgetRequest(source, { action: "preview", selection });
+  for (const plan of [await response.json(), await preview(source)]) {
+    assert.equal(plan.actionable, false);
+    assert.match(plan.reason, /routing\.md.*index\.md/);
+  }
+});
+
+test("a conflicting outside owner blocks preview even when the selected group also lists the session", async () => {
+  const source = fixture();
+  fs.appendFileSync(join(source.root, "MEMORY.md"), "- rollout_summaries/app.md (thread_id=app)\n");
+  writeFileSync(join(source.root, "rollout_summaries/app.md"), "thread_id: app\n\n- Independent evidence.\n");
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /conflict.*app/i);
+});
+
+test("referencing another project's note does not authorize replacing it with a tombstone", async () => {
+  const source = fixture(), registry = join(source.root, "MEMORY.md");
+  const path = "extensions/ad_hoc/notes/other.md", note = "- Separate billing credentials by tenant.\n";
+  writeFileSync(join(source.root, path), note);
+  writeFileSync(registry, readFileSync(registry, "utf8").replace("## Task 1: Delivery", `See [reference](${path}).\n\n## Task 1: Delivery`));
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 200);
+  assert.equal(readFileSync(join(source.root, path), "utf8"), note);
+});
+
+test("outside Task Group ownership conflicts with the session start before database removal", async () => {
+  const source = fixture(), registry = join(source.root, "MEMORY.md");
+  writeFileSync(registry, readFileSync(registry, "utf8").replace("cwd=/work/app;", "cwd=/work/application;"));
+  const before = projectBytes(source.home);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /conflict.*app/i);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 400);
+  assert.deepEqual(projectBytes(source.home), before);
+});
+
+test("a relative link with parentheses protects a rollout selected by session metadata alone", async () => {
+  const source = fixture();
+  const path = "rollout_summaries/app(1).md";
+  writeFileSync(join(source.root, path), "thread_id: app\n\n- Keep project routing deterministic.\n");
+  fs.appendFileSync(join(source.root, "rollout_summaries/neighbor.md"), "\nSee [evidence](app(1).md).\n");
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.ok(plan.retainedShared.some(section => section.path === path));
+  assert.match(plan.reason, /neighbor\.md/);
+});
+
+test("partly invalid outside scope cannot establish an independent copy", async () => {
+  const source = fixture();
+  const path = join(source.root, "MEMORY.md");
+  writeFileSync(path, readFileSync(path, "utf8").replace("cwd=/work/application;", "cwd=/work/application; cwd=relative;"));
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /Unresolved provenance/);
+});
+
+test("a session starting inside the project and continuing outside blocks Project Forget", async () => {
+  const source = fixture();
+  fs.appendFileSync(join(source.home, "sessions/app.jsonl"), JSON.stringify({ type: "turn_context", payload: { cwd: "/work/application" } }) + "\n");
+  const before = projectBytes(source.home);
+  const plan = await preview(source);
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /conflicting.*app/i);
+  assert.equal((await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory })).status, 400);
+  assert.deepEqual(projectBytes(source.home), before);
+});
+
 test("Project Apply reconciles both stores, preserves shared content and references, and records a verified backup", async () => {
   const source = fixture();
   const referencePath = "extensions/ad_hoc/notes/reference.md";
   writeFileSync(join(source.root, referencePath), "# Retained reference\n\nSee [source](../../../rollout_summaries/app-ui.md).\n");
+  const sharedRollout = "thread_id: app-ui\n\n- Independent evidence.\n";
+  writeFileSync(join(source.root, "rollout_summaries/app-ui.md"), sharedRollout);
+  const rawPath = join(source.root, "raw_memories.md");
+  const sharedRaw = "## Thread `app-ui`\n\n- See rollout_summaries/app-ui.md for details.\n\n";
+  writeFileSync(rawPath, readFileSync(rawPath, "utf8").replace(/## Thread `app-ui`[^#]+/, sharedRaw));
   const plan = await preview(source);
   assert.equal(plan.actionable, true, plan.reason);
+  assert.ok(plan.retainedShared.some(section => section.content === sharedRaw));
+  assert.ok(plan.retainedShared.some(section => section.content === sharedRollout));
   const before = projectBytes(source.home);
   const untouched = (files) => files.filter(([path]) => /^(sessions|archived_sessions|sqlite)\//.test(path));
   const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
@@ -215,7 +332,7 @@ test("Project Apply reconciles both stores, preserves shared content and referen
   assert.deepEqual(untouched(projectBytes(source.home)), untouched(before));
   for (const path of ["memory_summary.md", "MEMORY.md", "raw_memories.md"]) assert.ok(existsSync(join(source.root, path)));
   assert.equal(existsSync(join(source.root, "rollout_summaries/app.md")), false);
-  assert.equal(readFileSync(join(source.root, "rollout_summaries/app-ui.md"), "utf8"), "");
+  assert.equal(readFileSync(join(source.root, "rollout_summaries/app-ui.md"), "utf8"), sharedRollout);
   assert.match(readFileSync(join(source.root, referencePath), "utf8"), /app-ui\.md/);
   for (const path of ["memory_summary.md", "MEMORY.md"]) {
     const content = readFileSync(join(source.root, path), "utf8");
@@ -223,7 +340,8 @@ test("Project Apply reconciles both stores, preserves shared content and referen
     assert.match(content, /Preserve accessible keyboard navigation/);
     assert.match(content, /Separate billing credentials/);
   }
-  assert.doesNotMatch(readFileSync(join(source.root, "raw_memories.md"), "utf8"), /Thread `app(?:-ui)?`/);
+  assert.doesNotMatch(readFileSync(rawPath, "utf8"), /Thread `app`/);
+  assert.ok(readFileSync(rawPath, "utf8").includes(sharedRaw));
   const note = readFileSync(join(source.root, "extensions/ad_hoc/notes/routing.md"), "utf8");
   assert.doesNotMatch(note, /Keep project routing/);
   assert.match(note, /Separate billing credentials/);
@@ -372,6 +490,30 @@ test("Project Forget retains rollout, raw-thread and ad-hoc sources referenced b
   for (const [path, content] of originals) assert.deepEqual(readFileSync(join(source.root, path)), content);
   assert.ok(readFileSync(rawPath, "utf8").includes(rawShared));
   assert.deepEqual(readFileSync(join(source.home, "sessions/shared.jsonl")), session);
+});
+
+test("a protected ad-hoc note with independent durable knowledge stays intact and gets a separate tombstone", async () => {
+  const source = fixture();
+  const path = "extensions/ad_hoc/notes/shared.md";
+  const note = "- Preserve accessible keyboard navigation.\n";
+  writeFileSync(join(source.root, path), note);
+  const registry = join(source.root, "MEMORY.md");
+  // The independent copy is an exact match, even though a second selected Memory is similar.
+  writeFileSync(registry, readFileSync(registry, "utf8").replace("## Task 1: Delivery",
+    "## Task 1: Delivery\n\n- " + path + "\n- Preserve accessible keyboard shortcuts. [Task 1]"));
+  writeFileSync(join(source.root, "index.md"), "See [guidance](" + path + ").\n");
+  const plan = await preview(source);
+  assert.equal(plan.actionable, true, plan.reason);
+  assert.ok(plan.retainedShared.some(section => section.path === path));
+  const response = await forgetRequest(source, { action: "apply", plan, confirmedDirectory: plan.directory });
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  const result = await response.json();
+  assert.equal(readFileSync(join(source.root, path), "utf8"), note);
+  assert.ok(!result.changedPaths.includes(path));
+  assert.ok(!plan.sections.some(section => section.path === result.tombstonePath));
+  const markers = projectBytes(source.root).filter(([, content]) => content.includes("codex-explorer-forget:"));
+  assert.deepEqual(markers.map(([path]) => path), [result.tombstonePath]);
+  assert.equal(readFileSync(registry, "utf8").split("Preserve accessible keyboard navigation.").length - 1, 1);
 });
 
 test("a neighboring project retains the raw evidence of its parent thread", async () => {

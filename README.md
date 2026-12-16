@@ -39,6 +39,8 @@ The Aurora Studio appearance supports **Light**, **Dark**, and **System** in the
 - Previews and applies **Forget project…** for one directory and its descendants, with exact directory confirmation, removal of matching active Memory database rows, verified external backups, coordinated Markdown/SQLite rollback, retained shared Memories, and a verified result
 - Inspects dependencies before deleting one explicitly confirmed orphaned non-core Memory file, with revision revalidation and a verified external backup
 
+Both Forget previews follow surviving references through rollout summaries, raw Memory threads and ad-hoc notes. A protected source stays intact. If it contains a targeted Memory, the preview identifies the reference and blocks Apply. Project Forget also checks recorded changes of working directory in matching sessions. Independently documented copies in other projects remain in place.
+
 See the [Memory Forget user guide](docs/memory-forgetting.md) for the individual-Memory and project workflows, recovery behavior, and current limits.
 
 ### Session archive

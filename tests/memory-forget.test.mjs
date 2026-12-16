@@ -178,6 +178,21 @@ for (const kind of ["rollout", "raw"]) test(`a surviving reference blocks remova
   assert.deepEqual(bytes(root), before);
 });
 
+test("a surviving link protects an ad-hoc note even after confirming the durable source", async () => {
+  const { root } = fixture({ ambiguous: true });
+  const service = new MemoryForgetService(root);
+  const path = "extensions/ad_hoc/notes/simplicity.md";
+  writeFileSync(join(root, "index.md"), "See [note](" + path + ").\n");
+  const before = bytes(root);
+  const [candidate] = service.preview(selection(root)).durableCandidates;
+  const plan = service.preview({ ...selection(root), confirmedDurableIds: [candidate.id] });
+  assert.equal(plan.actionable, false);
+  assert.match(plan.reason, /index\.md/);
+  assert.ok(plan.retainedShared.some(section => section.path === path));
+  await assert.rejects(service.apply(plan), /not confirmed/);
+  assert.deepEqual(bytes(root), before);
+});
+
 test("a parent field and a prefix of the rollout ID never confer ownership of a raw thread", async () => {
   const { root } = fixture({ adHoc: false });
   const service = new MemoryForgetService(root);

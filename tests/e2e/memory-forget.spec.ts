@@ -1,3 +1,4 @@
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 test("selects, refreshes and cancels Project Forget while protecting unsaved editor changes", async ({ page }) => {
@@ -17,7 +18,7 @@ test("selects, refreshes and cancels Project Forget while protecting unsaved edi
   await directory.fill("/work/app");
   await dialog.getByRole("button", { name: "Preview project" }).click();
   await expect(dialog.getByText("Matching stage1_outputs (2)")).toBeVisible();
-  await expect(dialog.getByText("Retained shared Memories (1)")).toBeVisible();
+  await expect(dialog.getByText("Retained Memories and evidence (1)")).toBeVisible();
   await expect(dialog.getByText(/2 matching sessions stay untouched/)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Apply Forget plan" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Refresh preview" }).click();
@@ -59,7 +60,7 @@ test("previews, applies, and manually rechecks one visible Summary Memory", asyn
   await update.click();
   await apply.click();
 
-  await expect(dialog.getByText("Memory removed and verified; delete tombstone written.")).toBeVisible();
+  await expect(dialog.getByText("Memory removed and verified. Delete tombstone written.")).toBeVisible();
   await expect(dialog.getByText("memory_summary.md", { exact: true }).last()).toBeVisible();
   await dialog.getByRole("button", { name: "Recheck now" }).click();
   await expect(dialog.getByText("No positive copy currently appears in the Memory corpus.")).toBeVisible();
@@ -106,6 +107,25 @@ test("reaches orphan deletion only through the dedicated advanced workflow", asy
   await expect(page.getByRole("button", { name: /rollout_summaries\/orphan\.md/ })).toHaveCount(0);
 });
 
+test("Project Forget identifies the surviving link and blocks confirmation", async ({ page }) => {
+  const neighbor = "/tmp/codex-explorer-e2e-home/memories/rollout_summaries/neighbor.md";
+  const original = readFileSync(neighbor, "utf8");
+  try {
+    writeFileSync(neighbor, original + "\nSee [evidence](app.md).\n");
+    await page.goto("/");
+    await page.getByRole("button", { name: "Markdown memory" }).click();
+    await page.getByRole("button", { name: "Forget project…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Forget project…" });
+    await dialog.getByLabel("Project directory", { exact: true }).fill("/work/app");
+    await dialog.getByRole("button", { name: "Preview project" }).click();
+    await expect(dialog.getByText(/shared source .*app\.md.*referenced by rollout_summaries\/neighbor\.md/)).toBeVisible();
+    await expect(dialog.getByLabel("Confirm project directory", { exact: true })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Apply Forget plan" })).toBeDisabled();
+  } finally {
+    writeFileSync(neighbor, original);
+  }
+});
+
 test("applies a Project Forget plan after exact directory confirmation and shows the verified result", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Markdown memory" }).click();
@@ -126,8 +146,12 @@ test("applies a Project Forget plan after exact directory confirmation and shows
   await expect(apply).toBeDisabled();
   await confirmation.fill("/work/app");
   await apply.click();
-  await expect(dialog.getByText("Memory removed and verified; delete tombstone written.")).toBeVisible();
-  await expect(dialog.getByText("2 database Memory rows removed. No targeted positive Memory remains in Markdown or stage1_outputs.")).toBeVisible();
+  await expect(dialog.getByText("Memory removed and verified. Delete tombstone written.")).toBeVisible();
+  await expect(dialog.getByText("Verified Markdown in /tmp/codex-explorer-e2e-home/memories. Other stores were left untouched. Codex may regenerate Memories.")).toBeVisible();
+  await expect(dialog.getByText("Removed and verified 2 rows in stage1_outputs at /tmp/codex-explorer-e2e-home/memories_1.sqlite.")).toBeVisible();
+  const alternate = "/tmp/codex-explorer-e2e-home/memories_v2";
+  expect(readdirSync(alternate)).toEqual(["memory_summary.md"]);
+  expect(readFileSync(alternate + "/memory_summary.md", "utf8")).toBe("- Keep project routing deterministic.\n");
   await expect(dialog.getByText(/^Backup:/)).toBeVisible();
   await expect(dialog.getByText(/^Tombstone:/)).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();

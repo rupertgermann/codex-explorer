@@ -39,6 +39,7 @@ function isPlan(value: unknown): value is ForgetPlan {
     && (value.reason === null || typeof value.reason === "string")
     && isSelection(value.selection)
     && Array.isArray(value.durableCandidates) && value.durableCandidates.every(isSection)
+    && Array.isArray(value.retainedShared) && value.retainedShared.every(isSection)
     && Array.isArray(value.sections) && value.sections.every(isSection);
 }
 

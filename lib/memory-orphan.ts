@@ -1,8 +1,9 @@
+import { memoryReferences } from "./memory-evidence.ts";
 import { assertExternalMemoryBackup } from "./memory-backup.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { memoryHash, MemoryConflictError, MemoryRepository, resolveMemoryMarkdownPath } from "./memory.ts";
 import { AGGREGATE_MEMORY_PATHS, isAggregateMemoryPath } from "./memory-policy.ts";
 import { codexSessionsRoot, SessionRepository, sessionFileKey, type SessionSummary } from "./sessions.ts";
@@ -79,26 +80,6 @@ function linkedIds(content: string) {
   return ids;
 }
 
-function resolvesToCandidate(target: string, sourcePath: string, candidatePath: string) {
-  try {
-    const decoded = decodeURIComponent(target.split(/[?#]/, 1)[0]);
-    if (/^[a-z][a-z0-9+.-]*:/i.test(decoded)) return false;
-    const relativeTarget = decoded.startsWith("/") ? decoded.slice(1) : posix.join(posix.dirname(sourcePath), decoded);
-    return posix.normalize(relativeTarget) === candidatePath;
-  } catch {
-    return false;
-  }
-}
-
-export function referencesCandidate(line: string, sourcePath: string, candidatePath: string) {
-  if (line.includes(candidatePath)) return true;
-  // Markdown permits spaces in destinations enclosed in angle brackets.
-  for (const match of line.matchAll(/(?:\]\(|^\s*\[[^\]]+\]:)\s*(?:<([^>]+)>|(\S+?)(?=\)|\s|$))/g)) {
-    if (resolvesToCandidate(match[1] ?? match[2], sourcePath, candidatePath)) return true;
-  }
-  return false;
-}
-
 async function linkedSessions(root: string, location: OrphanSessionLink["location"], ids: Set<string>, source: string) {
   const { sessions } = await new SessionRepository(root).catalog({ refresh: true });
   const unresolved = sessions.find(session => session.incompleteMetadata);
@@ -140,7 +121,7 @@ export class MemoryOrphanService {
     const incomingReferences = repository.paths()
       .filter((path) => path !== candidate.path)
       .flatMap((path) => repository.read(path).content.split(/\r?\n/).flatMap((line, index) =>
-        referencesCandidate(line, path, candidate.path) ? [{ path, line: index + 1, excerpt: line.trim() }] : [],
+        memoryReferences(line, path)(candidate.path) ? [{ path, line: index + 1, excerpt: line.trim() }] : [],
       ));
     const provenanceSource = [candidate.content, ...incomingReferences.map(({ excerpt }) => excerpt)].join("\n");
     const ids = linkedIds(provenanceSource);

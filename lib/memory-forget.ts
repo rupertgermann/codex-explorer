@@ -18,8 +18,10 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openReadonly } from "./database.ts";
 import { atomicMemoryWrite, memoryHash, MemoryConflictError, MemoryRepository, resolveMemoryMarkdownPath } from "./memory.ts";
-import { codexSessionsRoot, SessionRepository } from "./sessions.ts";
-import { isAggregateMemoryFile, referencesCandidate } from "./memory-orphan.ts";
+import { codexSessionsRoot, scanJsonl, SessionRepository } from "./sessions.ts";
+import { sessionFileRevision } from "./session-file-cache.ts";
+import { isAggregateMemoryFile } from "./memory-orphan.ts";
+import { protectSharedEvidence, threadReferences, withoutRanges } from "./memory-evidence.ts";
 
 export type ForgetSectionKind = "summary" | "durable" | "raw" | "rollout" | "ad-hoc";
 
@@ -51,6 +53,7 @@ export type ForgetPlan = {
   reason: string | null;
   selection: ForgetSelection;
   durableCandidates: ForgetSection[];
+  retainedShared: ForgetSection[];
   sections: ForgetSection[];
 };
 
@@ -80,6 +83,7 @@ export type ForgetResult = {
   rolledBack: boolean;
   tombstonePath: string;
   verification: "suppressed";
+  verifiedRoot: string;
   removedDatabaseRows?: number;
 };
 
@@ -135,15 +139,6 @@ function taskAt(content: string, offset: number, headingLevel: 2 | 3) {
 
 function rolloutThreadId(content: string) {
   return content.match(/^thread_id:[ \t]*([a-z0-9_-]+)[ \t]*$/im)?.[1];
-}
-
-function* threadReferences(content: string, purpose: "ownership" | "retention") {
-  // Prose, quotes and parent links can protect evidence. Only a complete own ID selects it.
-  const field = purpose === "retention"
-    ? /\b(?:parent_)?thread_id[ \t]*[:=][ \t]*["'`]?([a-z0-9_-]+)/gi
-    : /\bthread_id[ \t]*[:=][ \t]*([a-z0-9_-]+)(?=[\s,;)\]}`]|$)/gi;
-  for (const match of content.matchAll(field)) yield match[1];
-  for (const match of content.matchAll(/rollout-[^\s)]*?([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/gi)) yield match[1];
 }
 
 function durableProvenance(content: string, sections: ForgetSection[]) {
@@ -213,6 +208,36 @@ function bulletSections(path: string, kind: ForgetSectionKind, content: string):
   });
 }
 
+function reconcileEvidence(files: Map<string, string>, proposed: ForgetSection[], targets: Set<string>, independent = new Set<string>()) {
+  const exclusive = new Set([...targets].filter(target => !independent.has(target)));
+  const normalizeMarkers = (content: string) => content.replace(/^ {0,3}(?:[+*]|\d{1,9}[.)])[ \t]+/gm, "- ");
+  const hasExact = (content: string) => content.split(/\r?\n/).some(line => exclusive.has(canonical(line)));
+  // A linked document can contain the Memory outside any generated bullet.
+  // Inspect these sources for conflicts without ever proposing them for removal.
+  const inspectOnly: ForgetSection[] = [];
+  const selectedPaths = new Set(proposed.map(section => section.path));
+  for (const [path, content] of files) {
+    const kind = kindFor(path);
+    if ((kind === "ad-hoc" || kind === "rollout") && !selectedPaths.has(path) && hasExact(normalizeMarkers(content))) {
+      inspectOnly.push(rangeSection(path, kind, content, 0, content.length, "exact", []));
+    }
+  }
+  return protectSharedEvidence(files, proposed, section => {
+    // Protected sources can use prose or other Markdown markers than the generated summary.
+    const content = normalizeMarkers(section.content);
+    if (hasExact(content)) return "exact";
+    let related = false;
+    for (const bullet of bulletSections(section.path, section.kind, content)) {
+      if (bullet.content.includes(TOMBSTONE_MARKER)) continue;
+      const text = canonical(bullet.content);
+      if (independent.has(text)) continue;
+      if (exclusive.has(text)) return "exact";
+      if (matchAny(bullet, exclusive)) related = true;
+    }
+    return related ? "related" : undefined;
+  }, inspectOnly);
+}
+
 function rangeSection(
   path: string,
   kind: ForgetSectionKind,
@@ -256,12 +281,6 @@ function durableTaskGroup(content: string, section: ForgetSection) {
   );
 }
 
-function withoutRanges(content: string, sections: ForgetSection[]) {
-  return [...sections]
-    .sort((left, right) => right.startOffset - left.startOffset)
-    .reduce((next, section) => next.slice(0, section.startOffset) + next.slice(section.endOffset), content);
-}
-
 function projectDirectory(value: string) {
   const directory = value.trim();
   return isAbsolute(directory) && !/[\0\r\n]/.test(value) ? resolve(directory) : null;
@@ -281,9 +300,15 @@ function projectGroups(content: string) {
       .map((match) => projectDirectory(match[1] ?? match[2] ?? match[3] ?? match[4]));
     const directories = workingDirectories
       .filter((directory): directory is string => directory !== null);
-    const paths = [...section.content.matchAll(/(?:rollout_summaries|extensions\/ad_hoc\/notes)\/[^\s)\]`]+\.md/g)].map((match) => match[0]);
+    // Only structured source entries establish provenance. Inline links can still protect a source.
+    const paths = [...section.content.matchAll(/^- ((?:rollout_summaries|extensions\/ad_hoc\/notes)\/[^\s)\]`]+\.md)(?=\s|$)/gm)].map(match => match[1]);
     return { section, directories, invalidDirectory: workingDirectories.includes(null), paths };
   });
+}
+
+function independentlyScoped(groups: ReturnType<typeof projectGroups>, directory: string) {
+  return groups.filter(group => !group.invalidDirectory && group.directories.length
+    && group.directories.every(cwd => !insideProject(cwd, directory)));
 }
 
 function projectDatabaseRows(path: string) {
@@ -313,6 +338,7 @@ function projectDatabaseRows(path: string) {
 export class MemoryForgetService {
   readonly root: string;
   readonly backupRoot: string;
+  private readonly turnDirectories = new Map<string, { revision: string; directories: Set<string> }>();
 
   constructor(root: string, backupRoot = join(dirname(resolve(root)), "memory-forget-backups")) {
     this.root = resolve(/* turbopackIgnore: true */ root);
@@ -360,7 +386,7 @@ export class MemoryForgetService {
       .filter((section, index, all) => all.findIndex(({ id }) => id === section.id) === index)
       .sort((left, right) => kindOrder.indexOf(left.kind) - kindOrder.indexOf(right.kind) || left.path.localeCompare(right.path));
 
-    const shared = this.protectSharedEvidence(contents, sections, sourceTargets);
+    const shared = reconcileEvidence(contents, sections, sourceTargets);
     return {
       fingerprint: memoryHash(target),
       target,
@@ -370,7 +396,26 @@ export class MemoryForgetService {
       selection,
       durableCandidates,
       sections: shared.sections,
+      retainedShared: shared.retainedShared,
     };
+  }
+
+  // A chat can change directories. Reuse only unchanged scans during backup and verification.
+  private async sessionDirectories(path: string) {
+    const revision = sessionFileRevision(path);
+    const cached = this.turnDirectories.get(path);
+    if (cached?.revision === revision) return cached.directories;
+    const directories = new Set<string>();
+    let invalid = false;
+    const scan = await scanJsonl(path, Infinity, ({ type, payload }) => {
+      if (type !== "turn_context" || !payload || typeof payload !== "object" || !("cwd" in payload)) return;
+      const directory = typeof payload.cwd === "string" ? projectDirectory(payload.cwd) : null;
+      if (directory) directories.add(directory);
+      else invalid = true;
+    }, { maxRecordBytes: 32 * 1024 * 1024 });
+    if (invalid || scan.skippedLines || revision !== sessionFileRevision(path)) return null;
+    this.turnDirectories.set(path, { revision, directories });
+    return directories;
   }
 
   async previewProject(selection: ProjectForgetSelection, database?: DatabaseSync): Promise<ProjectForgetPlan> {
@@ -380,10 +425,12 @@ export class MemoryForgetService {
     const durable = contents.get("MEMORY.md") ?? "";
     const groups = projectGroups(durable);
     const codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
-    const sessions = [
-      ...(await new SessionRepository(codexSessionsRoot()).catalog({ refresh: true })).sessions,
-      ...(await new SessionRepository(process.env.CODEX_ARCHIVED_SESSIONS_DIRECTORY || join(codexHome, "archived_sessions")).catalog({ refresh: true })).sessions,
+    const repositories = [
+      new SessionRepository(codexSessionsRoot()),
+      new SessionRepository(process.env.CODEX_ARCHIVED_SESSIONS_DIRECTORY || join(codexHome, "archived_sessions")),
     ];
+    const sessions = (await Promise.all(repositories.map(async repository =>
+      (await repository.catalog({ refresh: true })).sessions.map(session => ({ ...session, repository }))))).flat();
     const directory = projectDirectory(selection.directory);
     const blockers: string[] = [];
     const plan: ProjectForgetPlan = {
@@ -416,6 +463,7 @@ export class MemoryForgetService {
 
     const selected = groups.filter((group) => group.directories.length > 0 && group.directories.every((cwd) => insideProject(cwd, directory)));
     const outside = groups.filter((group) => !selected.includes(group));
+    const independentGroups = independentlyScoped(outside, directory);
     const scoped = groups.filter((group) => group.directories.length > 0);
     if (selected.length > 0 && selected.length === scoped.length) blockers.push("This directory covers every project-scoped Task Group. Project Forget cannot erase the complete corpus.");
     for (const group of selected.filter((group) => group.invalidDirectory)) blockers.push(`Unresolved provenance: ${group.section.path}:${group.section.startLine} has an invalid applies_to working directory.`);
@@ -437,7 +485,22 @@ export class MemoryForgetService {
       return normalized !== null && insideProject(normalized, directory);
     }).map(({ id }) => id))].sort();
     plan.untouchedSessionCount = plan.matchedSessionIds.length;
+    for (const id of plan.matchedSessionIds) {
+      if (sessionScope(id) !== "inside") {
+        blockers.push(`Unresolved provenance: conflicting or unknown working directories for session ${id}.`);
+        continue;
+      }
+      for (const session of sessionsById.get(id) ?? []) {
+        const turns = await this.sessionDirectories(session.repository.resolveSessionPath(session.path));
+        if (!turns) {
+          blockers.push(`Session working directories could not be verified for ${session.path}.`);
+        } else if ([...turns].some(cwd => !insideProject(cwd, directory))) {
+          blockers.push(`Unresolved provenance: conflicting working directories for session ${id} in ${session.path}.`);
+        }
+      }
+    }
     const selectedThreads = new Set(selected.flatMap(group => [...threadReferences(group.section.content, "ownership")]));
+    const outsideOwners = new Set(independentGroups.flatMap(group => [...threadReferences(group.section.content, "ownership")]));
     const outsideThreads = new Set(outside.flatMap(group => [...threadReferences(group.section.content, "retention")]));
     const selectedPaths = new Set(selected.flatMap((group) => group.paths));
     const outsidePaths = new Set(outside.flatMap((group) => group.paths));
@@ -460,7 +523,7 @@ export class MemoryForgetService {
       const remainingSources = outsideBullets.filter((source) => canonical(source.content) === target);
       if (remainingSources.length) {
         plan.retainedShared.push({ ...section, signals: ["durable source remains outside this directory"] });
-        if (remainingSources.some((source) => !belongsTo(source, scoped))) blockers.push(`Unresolved provenance: a durable source of ${section.path}:${section.startLine} has no project scope.`);
+        if (remainingSources.some((source) => !belongsTo(source, independentGroups))) blockers.push(`Unresolved provenance: a durable source of ${section.path}:${section.startLine} has no valid outside project scope.`);
       } else {
         if (outsideBullets.some((source) => matchCandidate(source, target, section.content))) blockers.push(`Unresolved provenance: ${section.path}:${section.startLine} also has a related durable source outside this directory.`);
         plan.sections.push({ ...section, match: "exact", signals: ["exact positive copy of a selected durable Memory"] });
@@ -475,7 +538,10 @@ export class MemoryForgetService {
       const { path, content } = document;
       const threadId = rolloutThreadId(content);
       if (threadId && selectedPaths.has(path)) selectedThreads.add(threadId);
-      if (threadId && outsidePaths.has(path)) outsideThreads.add(threadId);
+      if (threadId && outsidePaths.has(path)) {
+        outsideThreads.add(threadId);
+        outsideOwners.add(threadId);
+      }
       const scope = threadId ? sessionScope(threadId) : "unknown";
       if (!selectedPaths.has(path) && scope !== "inside" && scope !== "conflict") {
         if (scope === "unknown" && !outsidePaths.has(path)) {
@@ -484,12 +550,15 @@ export class MemoryForgetService {
         continue;
       }
       const section = rangeSection(path, "rollout", content, 0, content.length, "exact", [selectedPaths.has(path) ? "Task Group rollout reference" : `session metadata ${threadId}`]);
-      if (outsidePaths.has(path)) {
-        plan.retainedShared.push(section);
-      } else if (scope === "conflict" || selectedPaths.has(path) && scope === "outside") {
+      if (scope === "conflict" || selectedPaths.has(path) && !outsidePaths.has(path) && scope === "outside") {
         blockers.push(`Unresolved provenance: ${path} has conflicting Task Group or session project evidence.`);
       } else {
         plan.sections.push(section);
+      }
+    }
+    for (const id of outsideOwners) {
+      if (sessionScope(id) === "inside") {
+        blockers.push(`Unresolved provenance: outside Task Group ownership conflicts with session ${id}.`);
       }
     }
     const raw = contents.get("raw_memories.md") ?? "";
@@ -504,8 +573,7 @@ export class MemoryForgetService {
         continue;
       }
       const section = rangeSection("raw_memories.md", "raw", raw, thread.index, threads[index + 1]?.index ?? raw.length, "exact", [`thread id ${thread[1]}`]);
-      if (outsideThreads.has(thread[1])) plan.retainedShared.push(section);
-      else if (scope === "conflict" || selectedThreads.has(thread[1]) && scope === "outside") blockers.push(`Unresolved provenance: raw thread ${thread[1]} has conflicting project evidence.`);
+      if (scope === "conflict" || selectedThreads.has(thread[1]) && !outsideThreads.has(thread[1]) && scope === "outside") blockers.push(`Unresolved provenance: raw thread ${thread[1]} has conflicting project evidence.`);
       else plan.sections.push(section);
     }
     for (const section of bulletSections("raw_memories.md", "raw", raw)) {
@@ -513,19 +581,26 @@ export class MemoryForgetService {
         && !threads.some((thread, index) => thread.index <= section.startOffset && (threads[index + 1]?.index ?? raw.length) >= section.endOffset)) considerCopy(section);
     }
     for (const document of documents.filter(({ path }) => kindFor(path) === "ad-hoc")) {
-      if (selectedPaths.has(document.path) && !document.content.includes(TOMBSTONE_MARKER)) {
-        const section = rangeSection(document.path, "ad-hoc", document.content, 0, document.content.length, "exact", ["Task Group source reference"]);
-        if (outsidePaths.has(document.path)) plan.retainedShared.push(section);
-        else plan.sections.push(section);
-        continue;
+      // A reference alone cannot assign an entire note to a project.
+      if (selectedPaths.has(document.path) && outsidePaths.has(document.path)) {
+        // Check the whole shared note for conflicts with the selected Memories.
+        plan.sections.push(rangeSection(document.path, "ad-hoc", document.content, 0, document.content.length, "related", ["Shared Task Group source"]));
+      } else {
+        for (const section of bulletSections(document.path, "ad-hoc", document.content)) considerCopy(section);
       }
-      for (const section of bulletSections(document.path, "ad-hoc", document.content)) considerCopy(section);
     }
-    for (const group of outside.filter((group) => group.directories.length === 0)) {
+    for (const group of outside.filter(group => !group.directories.length || group.invalidDirectory)) {
       if ([...threadReferences(group.section.content, "retention")].some(id => sessionScope(id) === "inside") || group.paths.some((path) => plan.sections.some((section) => section.path === path))) {
         blockers.push(`Unresolved provenance: ${group.section.path}:${group.section.startLine} has no valid applies_to working directory.`);
       }
     }
+
+    // A durable copy independently scoped to another project is allowed to survive.
+    const independent = new Set(outsideBullets.filter(section => belongsTo(section, independentGroups)).map(section => canonical(section.content)));
+    const shared = reconcileEvidence(contents, plan.sections, targets, independent);
+    plan.sections = shared.sections;
+    plan.retainedShared.push(...shared.retainedShared);
+    if (shared.reason) blockers.push(shared.reason);
 
     const databasePaths = existsSync(/* turbopackIgnore: true */ codexHome) ? readdirSync(/* turbopackIgnore: true */ codexHome, { withFileTypes: true })
       .filter((entry) => entry.isFile() && /^memories_\d+\.sqlite$/.test(entry.name)).map(({ name }) => join(codexHome, name)) : [];
@@ -593,7 +668,8 @@ export class MemoryForgetService {
       originals.set(path, content);
     }
 
-    const linkedNote = plan.sections.find(({ kind }) => kind === "ad-hoc");
+    const protectedNote = plan.retainedShared.some(section => section.kind === "ad-hoc");
+    const linkedNote = protectedNote ? undefined : plan.sections.find(({ kind }) => kind === "ad-hoc");
     const tombstonePath = linkedNote?.path ?? `extensions/ad_hoc/notes/${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-forget-${plan.fingerprint.slice(0, 10)}-${randomUUID().slice(0, 8)}.md`;
     this.rejectDuplicateTombstone(plan.fingerprint, tombstonePath);
     if (!linkedNote && existsSync(this.safeNewPath(tombstonePath))) throw new MemoryConflictError("The planned tombstone path already exists.");
@@ -628,14 +704,8 @@ export class MemoryForgetService {
     }
     if (!linkedNote) outputs.set(tombstonePath, tombstone);
     if (project) {
-      const documents = new MemoryRepository(this.root).paths().map(path => ({
-        path, content: outputs.get(path) ?? readFileSync(resolveMemoryMarkdownPath(this.root, path), "utf8"),
-      }));
       for (const [path, content] of outputs) {
-        if (content?.trim() !== "" || isAggregateMemoryFile(this.root, path)) continue;
-        const referenced = documents.some((document) => document.path !== path
-          && document.content.split(/\r?\n/).some((line) => referencesCandidate(line, document.path, path)));
-        if (!referenced) outputs.set(path, null);
+        if (content?.trim() === "" && !isAggregateMemoryFile(this.root, path)) outputs.set(path, null);
       }
     }
 
@@ -711,7 +781,7 @@ export class MemoryForgetService {
       writeFileSync(manifestPath, JSON.stringify({ ...manifest, status: "committed", paths: [...outputs.keys()] }, null, 2));
       // COMMIT is the final fallible operation; runtime failures before it restore both stores.
       database?.exec("COMMIT");
-      return { changedPaths: [...outputs.keys()], manifestPath, rolledBack: false, tombstonePath, verification: "suppressed", ...(project ? { removedDatabaseRows: project.database.rows.length } : {}) };
+      return { verifiedRoot: this.root, changedPaths: [...outputs.keys()], manifestPath, rolledBack: false, tombstonePath, verification: "suppressed", ...(project ? { removedDatabaseRows: project.database.rows.length } : {}) };
     } catch (error) {
       const rollbackFailures: string[] = [];
       if (database) {
@@ -755,8 +825,7 @@ export class MemoryForgetService {
       bulletSections(section.path, section.kind, section.content).map(({ content }) => canonical(content)));
     const targets = new Set(positive(plan.sections));
     const durable = existsSync(join(this.root, "MEMORY.md")) ? new MemoryRepository(this.root).read("MEMORY.md").content : "";
-    const outside = projectGroups(durable).filter((group) => group.directories.length
-      && group.directories.every((cwd) => !insideProject(cwd, plan.directory)));
+    const outside = independentlyScoped(projectGroups(durable), plan.directory);
     const retained = new Set(positive([...plan.retainedShared, ...outside.map(({ section }) => section)]));
     const resurfaced = this.allSections().filter((section) => !section.content.includes(TOMBSTONE_MARKER)
       && targets.has(canonical(section.content)) && !retained.has(canonical(section.content)));
@@ -823,47 +892,6 @@ export class MemoryForgetService {
       && candidate.startOffset <= section.startOffset
       && candidate.endOffset >= section.endOffset
       && (candidate.startOffset < section.startOffset || candidate.endOffset > section.endOffset)));
-  }
-
-  // Follow references from the text that will survive, including Markdown outside the generated files.
-  private protectSharedEvidence(files: Map<string, string>, sections: ForgetSection[], targets: Set<string>) {
-    if (!sections.some(section => section.kind === "rollout" || section.kind === "raw")) return { sections, reason: null };
-    const byPath = Map.groupBy(sections, section => section.path);
-    const rollouts = new Map([...byPath].filter(([, ranges]) => ranges[0].kind === "rollout"));
-    const headers = [...(files.get("raw_memories.md") ?? "").matchAll(/^## Thread `([^`]+)`/gm)];
-    const raw = Map.groupBy(byPath.get("raw_memories.md") ?? [], section =>
-      headers.findLast(header => header.index <= section.startOffset)?.[1]);
-    const pending: [string, string][] = [];
-    for (const [path, content] of files) {
-      const ranges = byPath.get(path);
-      pending.push([path, ranges ? withoutRanges(content, ranges) : content]);
-    }
-    const retained = new Set<ForgetSection>();
-    // Each restored range can rescue further sources. Visit it once, even in a cycle.
-    const retain = (section: ForgetSection) => {
-      if (retained.has(section)) return;
-      retained.add(section);
-      pending.push([section.path, section.content]);
-    };
-    for (const [source, text] of pending) {
-      if (!text) continue;
-      for (const id of threadReferences(text, "retention")) raw.get(id)?.forEach(retain);
-      if (!rollouts.size) continue;
-      const lines = text.split(/\r?\n/);
-      for (const [path, ranges] of rollouts) {
-        if (source === path || !lines.some(line => referencesCandidate(line, source, path))) continue;
-        rollouts.delete(path);
-        ranges.forEach(retain);
-      }
-    }
-    let reason: string | null = null;
-    for (const section of retained) {
-      if (bulletSections(section.path, section.kind, section.content).some(bullet => matchAny(bullet, targets))) {
-        reason = "The selected Memory is still present in a shared source (" + section.path + "). Resolve its references before forgetting it.";
-        break;
-      }
-    }
-    return { sections: sections.filter(section => !retained.has(section)), reason };
   }
 
   private contents() {
