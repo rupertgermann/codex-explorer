@@ -57,7 +57,7 @@ If a preview stops early, choose **Scan complete transcript**. Explorer only rep
 
 Enter 3–200 characters in **Sessions** or **Search everything**. Both search the configured sessions directory. The session scan has a 20-second deadline and returns up to 100 readable matches across plain and compressed files, newest session start time first. The file path breaks ties.
 
-The first search after a restart can be slower for long compressed transcripts. During a complete scan of a compressed file, Explorer can build a small in-memory index (a Bloom filter). Later searches can skip unchanged files when the filter rules out a match. Explorer checks possible matches against the file itself.
+The first search after a restart can be slower for long compressed transcripts. When a search reads a compressed file to the end, Explorer can build a small in-memory index (a Bloom filter). Later searches can skip unchanged files when the filter rules out a match. Explorer checks possible matches against the file itself.
 
 The search cache can also remember one query that found no match per compressed file. The filters and queries stay in memory and disappear when the server stops. See [session search performance](docs/session-search-performance.md) for benchmarks and cache limits.
 
