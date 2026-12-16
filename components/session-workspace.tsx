@@ -40,6 +40,20 @@ type TranscriptUpdate =
   | { type: "complete"; session: Omit<SessionDetail, "entries"> }
   | { type: "error"; error: string };
 
+// A partial final record must never replace a usable preview.
+function validTranscriptResult(session: Omit<SessionDetail, "entries">, path: string) {
+  const { metrics, truncation, eventTypes } = session;
+  return session.path === path && !!metrics && !!truncation
+    && [session.id, session.filename, session.cwd, session.project, session.source, session.originator,
+      session.parentThreadId, session.title, session.model, session.effort].every(value => typeof value === "string")
+    && ["user", "codex", "automation", "unknown"].includes(session.provenance)
+    && [session.startedAt, session.modifiedAt, session.size, metrics.events, metrics.userMessages,
+      metrics.assistantMessages, metrics.toolCalls, metrics.durationMs, metrics.scannedBytes, metrics.skippedLines,
+      truncation.oversizedRecords, truncation.invalidRecords].every(Number.isFinite)
+    && [session.truncated, truncation.scanLimitReached, truncation.entryLimitReached].every(value => typeof value === "boolean")
+    && Array.isArray(eventTypes) && eventTypes.every(item => typeof item?.type === "string" && Number.isFinite(item.count));
+}
+
 async function sessionRequest<T>(url: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(url, { ...init, cache: "no-store" });
   const data = await response.json();
@@ -176,17 +190,18 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
   const fullScanAbort = useRef<AbortController | null>(null);
   const rawPageAbort = useRef<AbortController | null>(null);
 
-  const loadSession = useCallback(async (path: string) => {
+  const loadSession = useCallback(async (path: string | null) => {
     sessionAbort.current?.abort();
-    const controller = new AbortController();
-    sessionAbort.current = controller;
     fullScanAbort.current?.abort();
     fullScanAbort.current = null;
     rawPageAbort.current?.abort();
     rawPageAbort.current = null;
-    setSessionLoading(true); setSession(null); setMessage(null);
-    dispatchArchiveNavigation({ type: "select", path });
+    setSessionLoading(Boolean(path)); setSession(null); setMessage(null);
+    dispatchArchiveNavigation({ type: "select", path: path ?? "" });
     setViewer("transcript"); setFullScanning(false); setFullProgress(0); setFullScanComplete(false); setRawPage(null); setRawLoading(false);
+    if (!path) return;
+    const controller = new AbortController();
+    sessionAbort.current = controller;
     try {
       const detail = await sessionRequest<SessionDetail>(`/api/sessions/document?path=${encodeURIComponent(path)}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
@@ -209,7 +224,7 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
       const next = await sessionRequest<SessionCatalog>("/api/sessions?refresh=1");
       setCatalog(next);
       const selected = next.sessions.find((candidate) => candidate.path === session?.path) ?? next.sessions[0];
-      if (selected) await loadSession(selected.path); else setSession(null);
+      await loadSession(selected?.path ?? null);
       setMessage({ kind: "success", text: `Indexed ${formatNumber(next.totals.sessions)} session files.` });
     } catch (error) {
       setMessage({ kind: "error", text: error instanceof Error ? error.message : "Could not load Codex sessions." });
@@ -263,37 +278,41 @@ export function SessionWorkspace({ initialPath, initialQuery, active = true }: {
       const decoder = new TextDecoder();
       let buffer = "";
 
-      const accept = (update: TranscriptUpdate) => {
-        if (controller.signal.aborted) return;
-        if (update.type === "entry") entries.push(update.entry);
-        if (update.type === "progress") {
-          setFullProgress(update.totalBytes ? update.scannedBytes / update.totalBytes : 0);
-          setSession((current) => current?.path === path
-            ? { ...current, entries: [...entries], metrics: { ...current.metrics, scannedBytes: update.scannedBytes } }
-            : current);
-        }
-        if (update.type === "complete") {
-          setSession((current) => current?.path === path ? { ...update.session, entries: [...entries] } : current);
-          setFullProgress(1);
-          setFullScanComplete(true);
-        }
-        if (update.type === "error") throw new Error(update.error);
-      };
-
+      let completed: Omit<SessionDetail, "entries"> | undefined;
       while (true) {
         const { done, value } = await reader.read();
+        controller.signal.throwIfAborted();
         buffer += decoder.decode(value, { stream: !done });
         const lines = buffer.split("\n");
-        buffer = done ? "" : lines.pop() ?? "";
-        for (const line of lines) if (line) accept(JSON.parse(line) as TranscriptUpdate);
-        if (done) {
-          if (buffer.trim()) accept(JSON.parse(buffer) as TranscriptUpdate);
-          break;
+        if (!done) buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const update = JSON.parse(line) as TranscriptUpdate;
+          if (update.type === "error") throw new Error(update.error);
+          if (completed) throw new Error("Unexpected data after the final transcript message.");
+          if (update.type === "entry") entries.push(update.entry);
+          if (update.type === "progress") {
+            setFullProgress(update.totalBytes ? update.scannedBytes / update.totalBytes : 0);
+            const visible = [...entries];
+            setSession(current => current?.path === path
+              ? { ...current, entries: visible, metrics: { ...current.metrics, scannedBytes: update.scannedBytes } }
+              : current);
+          }
+          if (update.type === "complete") completed = update.session;
         }
+        if (done) break;
       }
-      if (!controller.signal.aborted) setMessage({ kind: "success", text: `Scanned the complete transcript (${formatNumber(entries.length)} visible entries).` });
+      if (!completed || !validTranscriptResult(completed, path)) {
+        throw new Error("Transcript scan incomplete. The stream ended without a valid final message for this session.");
+      }
+      setSession({ ...completed, entries });
+      setFullProgress(1);
+      setFullScanComplete(true);
+      setMessage({ kind: "success", text: `Scanned the complete transcript (${formatNumber(entries.length)} visible entries).` });
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) {
+      if (fullScanAbort.current !== controller) return;
+      setSession(session);
+      if (!controller.signal.aborted) {
         setMessage({ kind: "error", text: error instanceof Error ? error.message : "Complete transcript scan failed." });
       }
     } finally {
