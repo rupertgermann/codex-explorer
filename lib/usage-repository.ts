@@ -1,3 +1,4 @@
+import { usageFields as object } from "./usage-fields.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -9,7 +10,6 @@ import { pruneUsageTelemetry, scanUsageTelemetry } from "./usage-telemetry.ts";
 import { createUsageAccounting } from "./usage-accounting.ts";
 import { dimensionKey, usageRangeError, type ActivityInterval, type Dimensions, type UsageData, type UsageEvent, type UsageProgress } from "./usage-report.ts";
 
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const string = (value: unknown) => typeof value === "string" ? value : "";
 const stamp = (value: unknown) => typeof value === "number" ? value : Date.parse(string(value)) / 1000;
 const unknown: Dimensions = { model: "unknown", effort: "unknown", speed: "unknown" };
@@ -207,7 +207,7 @@ export async function readUsageData(since: number, until: number, options: Usage
       progress();
       data.coverage.skippedRecords += scan.skippedLines;
       if (rewritten) data.coverage.rewrittenSessions++;
-      const hasUsage = accountingFile.finish(datedUsage);
+      const hasUsageEvidence = accountingFile.finish(datedUsage);
       for (const [turnId, turn] of turns) {
         const start = turn.start ?? turn.firstEvent, end = Math.min(turn.end ?? turn.last, until);
         if (start === undefined || end <= Math.max(start, since)) continue;
@@ -231,7 +231,7 @@ export async function readUsageData(since: number, until: number, options: Usage
         const key = JSON.stringify([sid, snapshot.t, snapshot.limitId, snapshot.windowMinutes, snapshot.resetsAt, snapshot.usedPercent]);
         if (!seenSnapshots.has(key)) { data.snapshots.push(snapshot); seenSnapshots.add(key); }
       }
-      if (hasUsage || snapshots.length) {
+      if (hasUsageEvidence || snapshots.length) {
         const old = sessionMap.get(sid);
         sessionMap.set(sid, { id: sid, title, parent, project: file.project, sources: [...(old?.sources ?? []), source] });
       }

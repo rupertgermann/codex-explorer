@@ -1,10 +1,10 @@
+import { usageFields as object } from "./usage-fields.ts";
 import { setImmediate } from "node:timers/promises";
 import { SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
 import { scanJsonl, type JsonRecord } from "./sessions.ts";
 import { TOKEN_FIELDS } from "./usage-report.ts";
 import { EVIDENCE_BUDGET, readUsageEvidence, writeUsageEvidence, type Evidence } from "./usage-evidence-cache.ts";
 
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const scalar = (value: unknown) => value === null || ["string", "number", "boolean"].includes(typeof value) ? value : false;
 const fields = (value: unknown, keys: readonly string[]) => {
   const row = object(value);

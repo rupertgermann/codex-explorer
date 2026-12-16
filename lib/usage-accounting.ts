@@ -1,6 +1,5 @@
+import { usageFields as object } from "./usage-fields.ts";
 import { TOKEN_FIELDS, emptyTokens, type Tokens, type UsageEvent } from "./usage-report.ts";
-
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 function tokens(value: unknown): Tokens | null {
   const row = object(value);
@@ -30,6 +29,7 @@ type Position = Omit<UsageEvent, "source" | "usage" | "responseId">;
 type Reading = { source: string; t: number; total: Tokens };
 type InitialCounter = { event: UsageEvent; total: Tokens; last: Tokens | null; pending?: CompactionRequest };
 type Counter = UsageEvent | InitialCounter;
+const counterEvent = (item: Counter) => "event" in item ? item.event : item;
 
 // A predecessor may be outside the period, or in a file scanned later.
 function resumedIncrement({ event, total, last }: InitialCounter, history: Reading[]) {
@@ -131,10 +131,10 @@ export function createUsageAccounting(since: number, until: number, repeatedSess
           compactions.set(responseId, request);
         }
       }
-      let hasUsage = markers.size > 0;
+      let hasUsageEvidence = markers.size > 0;
       for (const item of local) {
-        const event = "event" in item ? item.event : item;
-        if (inRange(event.t)) hasUsage = true;
+        const event = counterEvent(item);
+        if (inRange(event.t)) hasUsageEvidence = true;
         if (!dated(event)) {
           if (inRange(event.t)) coverage.undatedUsage++;
           continue;
@@ -142,7 +142,7 @@ export function createUsageAccounting(since: number, until: number, repeatedSess
         if ("event" in item && item.pending && !markers.has(item.pending.event.responseId)) item.pending = undefined;
         counters.push(item);
       }
-      return hasUsage;
+      return hasUsageEvidence;
     }
     return { compacted, request, counter, finish };
   }
@@ -151,7 +151,7 @@ export function createUsageAccounting(since: number, until: number, repeatedSess
     const events: UsageEvent[] = [];
     const occurrences = new Map<string, { source: string; count: number; kept: number }>();
     for (const item of counters) {
-      const event = "event" in item ? item.event : item;
+      const event = counterEvent(item);
       if ("event" in item) {
         const increment = resumedIncrement(item, history.get(event.sessionId) ?? []);
         if (!increment) {

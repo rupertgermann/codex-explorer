@@ -8,7 +8,7 @@ const reading = (total, last) => ({ total_token_usage: usage(total), last_token_
 const owned = { owned: true, forked: false };
 const dated = () => true;
 
-test("a resumed reading covers compaction only after subtracting the earlier baseline", () => {
+test("a carried reading cannot cover compaction, but a later increment can", () => {
   for (const [since, next, expected] of [[0, 130, [100, 100, 30]], [15, 130, [100, 30]], [15, 200, [100]]]) {
     const accounting = createUsageAccounting(since, 50, new Set(["same"]));
     // The catalog can deliver the resumed file first.
@@ -25,6 +25,21 @@ test("a resumed reading covers compaction only after subtracting the earlier bas
     assert.deepEqual(events.map(event => event.usage.total_tokens), expected);
     assert.equal(events.filter(event => event.responseId === "compact").length, next === 200 ? 0 : 1);
     assert.equal(coverage.duplicateEvents, 1);
+  }
+});
+
+test("only the normalized first resumed increment can cover a compaction", () => {
+  for (const [charge, expected] of [[30, [30]], [130, [130, 30]]]) {
+    const accounting = createUsageAccounting(15, 50, new Set(["same"]));
+    const first = accounting.beginFile("first");
+    first.counter(position(10), reading(100), owned);
+    first.finish(dated);
+    const resume = accounting.beginFile("resume");
+    resume.request(position(16), "compact", usage(charge), undefined, true);
+    resume.compacted("compact");
+    resume.counter(position(20), reading(130, 30), owned);
+    resume.finish(dated);
+    assert.deepEqual(accounting.finish().events.map(event => event.usage.total_tokens), expected);
   }
 });
 
