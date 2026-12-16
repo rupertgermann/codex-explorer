@@ -57,6 +57,22 @@ test("archive and search keep readable files and report bad compressed files wit
   await assert.rejects(new SessionRepository(root).catalog());
 });
 
+test("the search route passes cancellation through and reports the 20-second timeout", async t => {
+  archive(t);
+  const { GET } = await import("../app/api/sessions/search/route.ts");
+  const url = "http://localhost/api/sessions/search?q=needle";
+  const controller = new AbortController();
+  const pending = GET(new NextRequest(url, { signal: controller.signal }));
+  controller.abort(new Error("Search cancelled"));
+  assert.match((await (await pending).json()).error, /Search cancelled/);
+
+  const timeout = t.mock.method(AbortSignal, "timeout", () => AbortSignal.abort());
+  const response = await GET(new NextRequest(url));
+  assert.equal(timeout.mock.calls[0].arguments[0], 20_000);
+  assert.equal(response.status, 408);
+  assert.match((await response.json()).error, /exceeded 20 seconds/);
+});
+
 test("search returns readable matches alongside inaccessible plain sessions", async t => {
   const { root } = archive(t);
   const blocked = "nested/blocked file.jsonl";
