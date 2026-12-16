@@ -110,6 +110,16 @@ test("session content endpoints reject ancestor links escaping to a sibling with
   }
 });
 
+test("unresolvable session ancestors return 404 without exposing the archive path", async t => {
+  const { root } = archive(t);
+  symlinkSync("loop", join(root, "loop"), "dir");
+  for (const route of routes) {
+    const response = await request(route, "loop/secret.jsonl");
+    assert.equal(response.status, 404, route.name);
+    assert.ok(!(await response.text()).includes(root), route.name);
+  }
+});
+
 for (const linkedRoot of [false, true]) {
   test(`session content endpoints read plain and compressed files from a ${linkedRoot ? "linked" : "regular"} archive root`, async (t) => {
     const { directory, root } = archive(t);
