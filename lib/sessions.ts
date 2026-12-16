@@ -1,6 +1,7 @@
 import { newestFirst, insertRankedMatch, canRank, type SearchRank } from "./session-search-ranking.ts";
-import { cachedFilter, rulesOutMatch, saveFilter, searchProbe, SessionSearchFilter } from "./session-search-filter.ts";
+import { cachedFilter, rulesOutMatch, saveFilter, searchProbe, TrigramFilterBuilder } from "./session-search-filter.ts";
 import { revisionFromStat, SessionFileCache, sessionFileRevision } from "./session-file-cache.ts";
+import { ZstdFrameCheck } from "./zstd-frame-check.ts";
 import { sessionCalendar } from "./session-tree.ts";
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, lstatSync, openSync, closeSync, readSync, realpathSync, statSync } from "node:fs";
@@ -152,15 +153,18 @@ function timestamp(value: unknown, fallback: number) {
 export const sessionFileKey = (path: string) => path.replace(/\.zst$/i, "");
 const isSessionFile = (path: string) => /\.jsonl(?:\.zst)?$/i.test(path);
 
-async function* sessionStream(path: string, signal?: AbortSignal) {
+async function* sessionStream(path: string, signal?: AbortSignal, frame?: ZstdFrameCheck) {
   signal?.throwIfAborted();
   const source = createReadStream(path, { highWaterMark: 64 * 1024, signal });
   if (!path.endsWith(".zst")) { yield* source; return; }
   const decoder = createZstdDecompress();
   source.on("error", error => decoder.destroy(error));
+  if (frame) source.on("data", chunk => frame.add(chunk as Buffer));
   source.pipe(decoder);
-  try { yield* decoder; }
-  finally {
+  try {
+    yield* decoder;
+    frame?.finish(decoder.bytesWritten);
+  } finally {
     source.destroy();
     decoder.destroy();
   }
@@ -231,9 +235,10 @@ function sessionProvenance(payload: Record<string, unknown>): SessionProvenance 
 async function withSessionReader<T>(
   absolute: string, path: string, revision: string, signal: AbortSignal | undefined,
   read: (reader: SessionReader, getSummary: () => SessionSummary) => T | Promise<T>,
+  frame?: ZstdFrameCheck,
 ): Promise<T> {
   signal?.throwIfAborted();
-  const reader: SessionReader = { stream: sessionStream(absolute, signal), prefix: [] };
+  const reader: SessionReader = { stream: sessionStream(absolute, signal, frame), prefix: [] };
   try {
     const cached = summaryCache.get(absolute, revision);
     const record = cached ? null : await sessionHeader(reader);
@@ -423,7 +428,7 @@ function sessionSearchMatch(rawLine: string, line: number, query: string): Sessi
   return { line, kind: "raw", excerpt: searchExcerpt(readable, query) };
 }
 
-async function streamMatches({ stream, prefix }: SessionReader, query: string, collect: boolean, filter?: SessionSearchFilter) {
+async function streamMatches({ stream, prefix }: SessionReader, query: string, collect: boolean, filter?: TrigramFilterBuilder) {
   const matches: SessionSearchMatch[] = [], decoder = new StringDecoder("utf8");
   const needle = query.toLocaleLowerCase();
   let line = 1, tail = "", excerpt = "", hits = 0, found = false;
@@ -610,17 +615,18 @@ export class SessionRepository {
         return;
       }
 
+      const frame = compressed ? new ZstdFrameCheck() : undefined;
       await withSessionReader(absolute, path, revision, signal, async (reader, getSummary) => {
         const startedAt = knownStart ?? getSummary().startedAt;
         const collect = canRank(results, { path, startedAt });
-        const filter = compressed && probe && !cached ? new SessionSearchFilter(Number(file.size)) : undefined;
+        const filter = compressed && probe && !cached ? new TrigramFilterBuilder(Number(file.size)) : undefined;
         const { matches, fullyRead, sawLiteral } = await streamMatches(reader, needle, collect, filter);
         const absent = fullyRead && !sawLiteral ? probe?.literal : undefined;
         if (compressed && (knownStart === undefined || filter || absent)) {
           // Probe only for cache admission. A failure beyond the third complete
           // hit must not discard the result or certify the compressed tail.
           const verified = fullyRead || await reader.stream.next().then(chunk => chunk.done, () => false);
-          if (verified && !signal.aborted && sessionFileRevision(absolute) === revision) {
+          if (verified && frame?.verifiedSize === Number(file.size) && !signal.aborted && sessionFileRevision(absolute) === revision) {
             if (knownStart === undefined) remember(absolute, revision, startedAt);
             const bits = filter?.bits ?? cached?.bits;
             if (bits) saveFilter(absolute, revision, { bits, absent, startedAt });
@@ -629,7 +635,7 @@ export class SessionRepository {
         if (!matches.length) return;
         matches.sort((a, b) => priority[a.kind] - priority[b.kind] || a.line - b.line);
         insertRankedMatch(results, { ...getSummary(), matches });
-      });
+      }, frame);
     };
 
     const batch = async (paths: string[], phase: "rank" | "read") => {

@@ -47,7 +47,7 @@ These timings exclude fixture creation, assertions, HTTP and rendering. Long tra
 
 For a compressed file, a complete scan can now save two kinds of evidence in memory. A literal miss rules out the same phrase and longer phrases containing it. A Bloom filter records overlapping three-character sequences from the decoded text. If any sequence in a new query is absent, the file cannot match. A possible hit always goes through the normal matcher. Collisions and saturated filters can cost extra reads.
 
-Search checks the path and file revision on every query. It only saves evidence after a successful decode to the end of an unchanged file. A missing excerpt alone cannot establish that the text was absent. The filter covers the entire final decoded chunk, including lines after the third hit. Incomplete scans, errors and cache misses fall back to normal search. Queries outside printable ASCII and locales with contextual case mappings (Azeri, Lithuanian and Turkish) bypass this optimization. Unicode content still goes through the same lowercase conversion as the matcher.
+Search checks the path and file revision on every query. It only saves evidence after decoding an unchanged, complete single frame. A separate [Zstandard frame boundary check](https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1.1) catches truncated streams that the decoder can end without an error. Concatenated frames remain on the existing uncached path. A missing excerpt alone cannot establish that the text was absent. The filter covers the entire final decoded chunk, including lines after the third hit. Incomplete scans, errors and cache misses fall back to normal search. Queries outside printable ASCII and locales with contextual case mappings (Azeri, Lithuanian and Turkish) bypass this optimization. Unicode content still goes through the same lowercase conversion as the matcher.
 
 The separate process-local cache has a 48 MiB estimated budget. Each entry holds the path, revision, start time, filter and at most one absent lowercase query of up to 200 characters. No transcript or excerpt is retained in this cache and nothing is written to disk. Files under 2 KiB compressed use 512-byte filters. Larger files use 4 KiB. On the long fixture, five absent three-character queries reopened 0–300 files each with 512-byte filters and zero with 4 KiB filters. Long files and long paths reduce the number of entries that fit.
 
@@ -57,14 +57,14 @@ Times in milliseconds compare baseline `49e63ab` → revised search on macOS, No
 
 | Sessions | First selective | Repeat | Refinement | Unseen | Broad |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 197 → 197 | 122 → 37 | 116 → 20 | 121 → 21 | 33 → 33 |
-| 10,000 | 1,748 → 2,929 | 1,320 → 157 | 1,031 → 140 | 1,012 → 159 | 171 → 193 |
-| 50,000 | 7,912 → 8,059 | 6,085 → 899 | 6,172 → 925 | 6,121 → 899 | 887 → 952 |
-| 300 long | 248 → 503 | 217 → 22 | 269 → 19 | 200 → 19 | 29 → 32 |
+| 1,000 | 197 → 198 | 122 → 21 | 116 → 18 | 121 → 19 | 33 → 31 |
+| 10,000 | 1,748 → 1,285 | 1,320 → 135 | 1,031 → 139 | 1,012 → 139 | 171 → 147 |
+| 50,000 | 7,912 → 7,310 | 6,085 → 851 | 6,172 → 832 | 6,121 → 903 | 887 → 864 |
+| 300 long | 248 → 410 | 217 → 19 | 269 → 17 | 200 → 16 | 29 → 29 |
 
 The columns follow execution order. First and refinement are single calls. Repeat and broad are medians of three calls, and unseen is the median of three different phrases that hit different sessions. Each call checks ordered paths, three excerpts per match, roles, line numbers and read errors. On the 50,000-file fixture, the revised warm selective queries opened 51 compressed streams apiece, down from 50,000. Both implementations opened 100 streams for warm broad queries. The first selective call still reads every file and pays to build filters. No general improvement is expected for broad queries.
 
-Three additional cold runs per version, alternating execution order, gave medians of 1,505 → 1,635 ms on 10,000 short files and 283 → 487 ms on 300 long files. The extra cost on long transcripts was consistent.
+Before the frame check was added, three additional cold runs per version, alternating execution order, gave medians of 1,505 → 1,635 ms on 10,000 short files and 283 → 487 ms on 300 long files. The extra cost on long transcripts was consistent.
 
 ### Decompression concurrency
 
